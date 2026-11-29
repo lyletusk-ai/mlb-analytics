@@ -40348,9 +40348,12 @@ function upcomingFreeAgentsByPosition(opts) {
   opts = opts || {};
   const minAav = Number.isFinite(opts.minAav) ? opts.minAav : 2000000;
   const maxFaYear = Number.isFinite(opts.maxFaYear) ? opts.maxFaYear : 2027;
+  // Pool tag decides SP vs RP: starter rows (ALL / CSV_TEXT) have no Pos or
+  // Role column, so tagging both pitcher pools 'P' dropped every starter into
+  // an unrendered 'P' bucket — the SP filter came up empty.
   const pools = [
-    [(typeof ALL    !== 'undefined') ? ALL    : [], 'P'],
-    [(typeof RP_ALL !== 'undefined') ? RP_ALL : [], 'P'],
+    [(typeof ALL    !== 'undefined') ? ALL    : [], 'SP'],
+    [(typeof RP_ALL !== 'undefined') ? RP_ALL : [], 'RP'],
     [(typeof ALL_IF !== 'undefined') ? ALL_IF : [], 'IF'],
     [(typeof ALL_OF !== 'undefined') ? ALL_OF : [], 'OF'],
   ];
@@ -40365,7 +40368,7 @@ function upcomingFreeAgentsByPosition(opts) {
       if (+c.fa_year > maxFaYear) return;
       const aav = (typeof projectedFaAav === 'function') ? (projectedFaAav(r) || 0) : 0;
       if (aav < minAav) return;
-      const pos = (r.Pos || r.Role || 'P').toUpperCase();
+      const pos = (entry[1] === 'SP' || entry[1] === 'RP') ? entry[1] : (r.Pos || r.Role || 'P').toUpperCase();
       const posKey = (pos === 'OF' || pos === 'CF' || pos === 'LF' || pos === 'RF' || pos === 'DH') ? pos
                    : (pos === '1B' || pos === '2B' || pos === '3B' || pos === 'SS' || pos === 'C') ? pos
                    : (pos === 'SP') ? 'SP'
@@ -40405,7 +40408,7 @@ function restrictedFreeAgentsByPosition() {
   ];
   const byPos = {};
   const seen = {};
-  pools.forEach(arr => arr.forEach(r => {
+  pools.forEach((arr, poolIdx) => arr.forEach(r => {
     if (seen[r.Name]) return;
     const c = (typeof contractOf === 'function') ? contractOf(r.Name) : null;
     if (!c) return;
@@ -40418,7 +40421,8 @@ function restrictedFreeAgentsByPosition() {
     const war = Number.isFinite(+r.WAR) ? +r.WAR : 0;
     if (war < 1.0) return;     // limit to legitimate MLB contributors
     const aav = (typeof projectedFaAav === 'function') ? (projectedFaAav(r) || 0) : 0;
-    const pos = (r.Pos || r.Role || 'P').toUpperCase();
+    // Starter rows have no Pos/Role column — take SP/RP from the pool.
+    const pos = poolIdx === 0 ? 'SP' : poolIdx === 1 ? 'RP' : (r.Pos || r.Role || 'P').toUpperCase();
     // Same bucketing bug the FA Market Board had: RP_ALL rows carry Role
     // values Closer/Setup/Middle/Long which uppercase to CLOSER/SETUP/etc,
     // not the CL/SU/MR/LR shorthands the old branch tested. And the SP branch
@@ -40445,6 +40449,9 @@ function restrictedFreeAgentsByPosition() {
 window._faMarketMode = 'all';   // 'all' | 'restricted'
 window._faMarketPosFilter = 'all';   // 'all' | 'P' | 'SP' | 'RP' | 'IF' | 'OF' | 'C' | 'DH'
 window._faMarketPicked = new Set();   // multi-select for "Show selected as Dots"
+window._faMarketAge = 'any';          // 'any' | '27' | '30' | '33' (max age) | '34+'
+window._faMarketWar = 'any';          // 'any' | '1' | '2' | '3' | '4' (min WAR)
+window._faMarketSort = 'fv';          // 'fv' | 'war' | 'aav' | 'age'
 function renderFreeAgentMarketPanel(forceShow) {
   const existing = document.getElementById('holo-fa-market');
   if (existing) { existing.remove(); if (!forceShow) return; }
@@ -40471,6 +40478,24 @@ function renderFreeAgentMarketPanel(forceShow) {
     });
     byPos = filtered;
   }
+  // Age / WAR filters + sort. Age is age in 2026 (same as the AGE column).
+  const ageF = window._faMarketAge || 'any';
+  const warF = window._faMarketWar || 'any';
+  const sortK = window._faMarketSort || 'fv';
+  const passAge = p => ageF === 'any' ? true
+    : !Number.isFinite(p.age) ? false
+    : ageF === '34+' ? p.age >= 34 : p.age <= +ageF;
+  const passWar = p => warF === 'any' || (Number.isFinite(p.war) && p.war >= +warF);
+  const sorters = {
+    fv:  (a, b) => b.fv - a.fv,
+    war: (a, b) => (b.war || 0) - (a.war || 0),
+    aav: (a, b) => (b.aav || 0) - (a.aav || 0),
+    age: (a, b) => (Number.isFinite(a.age) ? a.age : 99) - (Number.isFinite(b.age) ? b.age : 99),
+  };
+  Object.keys(byPos).forEach(p => {
+    byPos[p] = byPos[p].filter(x => passAge(x) && passWar(x)).sort(sorters[sortK] || sorters.fv);
+    if (!byPos[p].length) delete byPos[p];
+  });
   const tc = mode === 'restricted' ? '#6fd3f5' : '#facc15';
   const tcAlt = mode === 'restricted' ? '#facc15' : '#6fd3f5';
   const esc = q => String(q == null ? '' : q).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -40557,8 +40582,25 @@ function renderFreeAgentMarketPanel(forceShow) {
           `<button class="hol-fa-pos" data-pos="${k}" style="background:${posFilter === k ? tc : 'transparent'};color:${posFilter === k ? '#0f1117' : tc};border:1px solid ${tc}88;border-radius:6px;padding:2px 8px;font:600 9px var(--mono);letter-spacing:0.06em;text-transform:uppercase;cursor:pointer">${lbl}</button>`
         ).join('')
     + '</div>'
-    + '<div style="height:1px;background:' + tc + '44;margin:0 0 9px"></div>'
-    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:9px">' + sections + '</div>'
+    // Age / WAR / sort filter row.
+    + (() => {
+        const chip = (cls, attr, val, cur, lbl) =>
+          `<button class="${cls}" data-${attr}="${val}" style="background:${cur === val ? tc : 'transparent'};color:${cur === val ? '#0f1117' : tc};border:1px solid ${tc}88;border-radius:6px;padding:2px 8px;font:600 9px var(--mono);letter-spacing:0.06em;text-transform:uppercase;cursor:pointer">${lbl}</button>`;
+        const label = t => `<span style="font:600 9px var(--mono);letter-spacing:0.14em;text-transform:uppercase;color:var(--holo-text-dim);margin:0 3px 0 ${t === 'Age:' ? 0 : 10}px">${t}</span>`;
+        return '<div style="display:flex;gap:5px;margin-bottom:8px;flex-wrap:wrap;align-items:center">'
+          + label('Age:') + [['any', 'Any'], ['27', '≤27'], ['30', '≤30'], ['33', '≤33'], ['34+', '34+']].map(([v, l]) => chip('hol-fa-age', 'age', v, ageF, l)).join('')
+          + label('WAR:') + [['any', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+']].map(([v, l]) => chip('hol-fa-war', 'war', v, warF, l)).join('')
+          + label('Sort:') + [['fv', 'FV'], ['war', 'WAR'], ['aav', '$AAV'], ['age', 'Youngest']].map(([v, l]) => chip('hol-fa-sort', 'sort', v, sortK, l)).join('')
+          + '</div>';
+      })()
+    + '<div style="height:1px;background:' + tc + '44;margin:0 0 6px"></div>'
+    + '<div style="display:flex;justify-content:flex-end;gap:6px;padding:0 13px 3px 0;font:600 8.5px var(--mono);letter-spacing:0.1em;color:var(--holo-text-dim)">'
+    +   '<span>' + totalAll + ' shown</span><span style="flex:1"></span>'
+    +   '<span style="width:26px;text-align:right">AGE</span><span style="width:32px;text-align:right">FV</span><span style="width:38px;text-align:right">WAR</span><span style="width:30px;text-align:right">FA</span><span style="width:50px;text-align:right">AAV</span>'
+    + '</div>'
+    + (sections
+        ? '<div style="display:grid;grid-template-columns:1fr 1fr;gap:9px">' + sections + '</div>'
+        : '<div style="padding:18px 6px;text-align:center;color:var(--holo-text-dim);font:400 12px var(--sans)">No free agents match these filters — loosen age / WAR.</div>')
     + '<div style="margin-top:11px;font:400 9.5px var(--mono);color:var(--holo-text-dim);line-height:1.55">'
     + (mode === 'restricted'
         ? 'Restricted: players 1-2 yrs from FA (fa_year 2028-29) with current MLB contribution (WAR ≥ 1.0). Quasi-controllable assets — extension or trade candidates. Click to open.'
@@ -40576,6 +40618,11 @@ function renderFreeAgentMarketPanel(forceShow) {
     window._faMarketPosFilter = b.getAttribute('data-pos');
     renderFreeAgentMarketPanel(true);
   }));
+  [['.hol-fa-age', 'age', '_faMarketAge'], ['.hol-fa-war', 'war', '_faMarketWar'], ['.hol-fa-sort', 'sort', '_faMarketSort']]
+    .forEach(([sel, attr, key]) => panel.querySelectorAll(sel).forEach(b => b.addEventListener('click', () => {
+      window[key] = b.getAttribute('data-' + attr);
+      renderFreeAgentMarketPanel(true);
+    })));
   // Row click: open the player. Checkbox click: toggle the multi-select set.
   panel.querySelectorAll('.hol-fa-check').forEach(chk => chk.addEventListener('click', e => {
     e.stopPropagation();
@@ -40621,7 +40668,14 @@ function renderFreeAgentMarketPanel(forceShow) {
     const inDiamond = (typeof AI_QUERY_STATE !== 'undefined' && AI_QUERY_STATE.layout && AI_QUERY_STATE.layout.teamDiamondName);
     if (inDiamond && typeof showAsDiamondPool === 'function') {
       const m = (window._faMarketMode === 'restricted') ? 'restricted' : 'fa';
-      showAsDiamondPool(m, 16, m === 'restricted' ? 'RESTRICTED FA' : 'FREE AGENTS', { posFilter: window._faMarketPosFilter });
+      const lbl = m === 'restricted' ? 'RESTRICTED FA' : 'FREE AGENTS';
+      if (ageF !== 'any' || warF !== 'any') {
+        // Age / WAR filters active — flank exactly what the board shows.
+        const names = POS_ORDER.filter(p => byPos[p]).flatMap(p => byPos[p].map(x => x.name)).slice(0, 40);
+        if (names.length) showAsDiamondPool('custom', names.length, lbl, { names });
+        return;
+      }
+      showAsDiamondPool(m, 16, lbl, { posFilter: window._faMarketPosFilter });
       return;
     }
     try { if (typeof toggleDiamondDotHighlight === 'function') toggleDiamondDotHighlight(); } catch (_e) {}
@@ -46517,11 +46571,11 @@ function renderTeamDiamondOverlay(layout) {
   header.innerHTML = `
     <div id="holo-diamond-wrap" style="display:flex;flex-direction:row;align-items:${_hdrCollapsed ? 'flex-start' : 'stretch'};gap:0">
       <div id="holo-diamond-title" style="display:flex;flex-direction:column;justify-content:${_hdrCollapsed ? 'flex-start' : 'center'};padding:${_hdrCollapsed ? '0 10px 0 2px' : '0 11px 0 2px'};min-width:${_hdrCollapsed ? '140px' : '148px'};max-width:${_hdrCollapsed ? '160px' : 'none'};position:relative;flex-shrink:0">
-        <div style="position:absolute;top:-2px;right:4px;display:flex;gap:3px;z-index:5">
-          <button id="holo-diamond-back" title="Back to previous team / full constellation"
-            style="background:rgba(15,17,23,0.85);border:1px solid var(--holo-accent-dim);border-radius:10px;color:var(--holo-accent);font:500 9px var(--mono);letter-spacing:0.08em;padding:2.5px 8px;cursor:pointer;text-transform:uppercase;white-space:nowrap">←</button>
-          <button id="holo-diamond-fwd" title="Forward to next team in history"
-            style="background:rgba(15,17,23,0.85);border:1px solid var(--holo-accent-dim);border-radius:10px;color:var(--holo-accent);font:500 9px var(--mono);letter-spacing:0.08em;padding:2.5px 8px;cursor:pointer;text-transform:uppercase;white-space:nowrap">→</button>
+        <div id="holo-diamond-nav" style="display:flex;gap:4px;margin:0 0 6px">
+          <button id="holo-diamond-back" class="holo-diamond-navbtn"
+            style="flex:1;background:rgba(15,17,23,0.85);border:1px solid var(--holo-accent-dim);border-radius:4px;color:var(--holo-accent);font:600 10px var(--mono);letter-spacing:0.06em;padding:4px 7px;cursor:pointer;text-transform:uppercase;white-space:nowrap">← Back</button>
+          <button id="holo-diamond-fwd" class="holo-diamond-navbtn"
+            style="flex:1;background:rgba(15,17,23,0.85);border:1px solid var(--holo-accent-dim);border-radius:4px;color:var(--holo-accent);font:600 10px var(--mono);letter-spacing:0.06em;padding:4px 7px;cursor:pointer;text-transform:uppercase;white-space:nowrap">Forward →</button>
         </div>
         <div style="font:700 ${_hdrCollapsed ? '12px' : '13.5px'} var(--sans);color:${teamColor};letter-spacing:0.02em;display:flex;align-items:center;gap:5px;line-height:1.15">
           <span id="holo-diamond-collapse" title="${_hdrCollapsed ? 'expand stat cards' : 'collapse stat cards (make room for the diamond)'}" style="cursor:pointer;display:inline-block;width:15px;text-align:center;color:var(--holo-text-dim);font:600 12px var(--mono);transform:${_hdrCollapsed ? 'rotate(0deg)' : 'rotate(90deg)'};transition:transform 0.15s">›</span>
@@ -46852,92 +46906,60 @@ function renderTeamDiamondOverlay(layout) {
   const collapseBtn = header.querySelector('#holo-diamond-collapse');
   const statsBox = header.querySelector('#holo-diamond-stats');
   const buttonsBox = header.querySelector('#holo-diamond-buttons');
-  // ── Diamond browsing history (browser-style ← / → navigation) ────────
-  // Each opened team is pushed onto a stack. Back/Forward move along it.
-  // Back at the start (index 0) closes the diamond → constellation.
-  window._DIAMOND_HISTORY = window._DIAMOND_HISTORY || { teams: [], index: -1 };
-  const _H = window._DIAMOND_HISTORY;
-  // Append current team to history if it's a fresh navigation (not back/fwd).
+  // ── Diamond step history (Back / Forward, ⌘Z / ⌘⇧Z) ─────────────────
+  // Every diamond render records a step = {team, What-If state}. Opening a
+  // team AND every edit (drag swap, sign, trade, cut, bench / bullpen /
+  // rotation move) re-renders through here, so each becomes one step.
+  // Back restores the previous step's team + What-If state exactly; Back at
+  // the first step exits to the constellation.
+  const _H = window._DIAMOND_HISTORY = window._DIAMOND_HISTORY || { steps: [], index: -1 };
+  if (!Array.isArray(_H.steps)) { _H.steps = []; _H.index = -1; }
+  const _snap = _diamondWhatIfSnapshot();
+  const _key = team + '|' + JSON.stringify(_snap);
   if (!window._DIAMOND_HISTORY_NAV_FLAG) {
-    // If we navigated to a new team from the middle of history, drop forward entries.
-    if (_H.index < _H.teams.length - 1) _H.teams.length = _H.index + 1;
-    // Don't push duplicates back-to-back (e.g. a rerender of the same team).
-    if (_H.teams[_H.index] !== team) {
-      _H.teams.push(team);
-      _H.index = _H.teams.length - 1;
+    const cur = _H.steps[_H.index];
+    if (!cur || cur.key !== _key) {             // identical re-renders (live refresh etc.) aren't steps
+      _H.steps.length = _H.index + 1;           // new step from mid-history drops the forward branch
+      _H.steps.push({ team, snap: _snap, key: _key });
+      if (_H.steps.length > 100) _H.steps.shift();
+      _H.index = _H.steps.length - 1;
     }
   }
   window._DIAMOND_HISTORY_NAV_FLAG = false;
-  // Helper — programmatically open a team's diamond by triggering the AI query.
-  function _navToTeam(t) {
-    window._DIAMOND_HISTORY_NAV_FLAG = true;
-    const input = document.getElementById('holo-ai-query');
-    if (input) {
-      input.value = (typeof _teamDiamondRequery === 'function') ? _teamDiamondRequery(t) : (t + ' team');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-  }
-  // Wire the back / forward chips.
+  // Input text as this render left it — ⌘Z in the search box only drives the
+  // diamond if the user hasn't typed something new since.
+  try { window._DIAMOND_INPUT_AT_RENDER = (document.getElementById('holo-ai-query') || {}).value; } catch (_e) {}
+
   const backBtn = header.querySelector('#holo-diamond-back');
   const fwdBtn = header.querySelector('#holo-diamond-fwd');
-  // Disable forward when there's nothing to go forward to.
-  const _hasFwd = _H.index < _H.teams.length - 1;
+  const _isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
+  const _mod = _isMac ? '⌘' : 'Ctrl+';
+  const _stepLabel = (from, to) => (!from || !to) ? '' : (from.team !== to.team ? to.team : 'undo last change');
+  const _hasFwd = _H.index < _H.steps.length - 1;
+  if (backBtn) {
+    backBtn.title = (_H.index > 0
+      ? 'Back: ' + _stepLabel(_H.steps[_H.index], _H.steps[_H.index - 1])
+      : 'Back to the full constellation') + '  (' + _mod + 'Z)';
+    backBtn.addEventListener('click', (e) => { e.stopPropagation(); _diamondHistoryBack(); });
+  }
   if (fwdBtn) {
     fwdBtn.style.opacity = _hasFwd ? '1' : '0.35';
     fwdBtn.style.cursor = _hasFwd ? 'pointer' : 'not-allowed';
     fwdBtn.title = _hasFwd
-      ? 'Forward to ' + _H.teams[_H.index + 1]
-      : 'No forward history';
+      ? 'Forward: ' + (_H.steps[_H.index + 1].team !== team ? _H.steps[_H.index + 1].team : 'redo change') + '  (' + _mod + (_isMac ? '⇧Z' : 'Shift+Z') + ')'
+      : 'Nothing to go forward to';
+    fwdBtn.addEventListener('click', (e) => { e.stopPropagation(); _diamondHistoryForward(); });
   }
-  // Back behavior: if there's a previous team, jump to it; otherwise close diamond.
-  if (backBtn) {
-    backBtn.title = _H.index > 0
-      ? 'Back to ' + _H.teams[_H.index - 1]
-      : 'Back to the full constellation';
-    backBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (_H.index > 0) {
-        _H.index -= 1;
-        _navToTeam(_H.teams[_H.index]);
-      } else {
-        // At the start — exit diamond entirely. Reset history so the next
-        // diamond open starts fresh.
-        _H.teams = []; _H.index = -1;
-        try { if (typeof clearAIQuery === 'function') clearAIQuery(); } catch (_e) {}
-      }
+  [[backBtn, true], [fwdBtn, _hasFwd]].forEach(([btn, enabled]) => {
+    if (!btn) return;
+    btn.addEventListener('mouseenter', () => {
+      if (!enabled) return;
+      btn.style.background = 'var(--holo-accent)'; btn.style.color = '#060b14'; btn.style.borderColor = 'var(--holo-accent)';
     });
-    const _bHover = () => {
-      backBtn.style.background = 'var(--holo-accent)';
-      backBtn.style.color = '#060b14';
-      backBtn.style.borderColor = 'var(--holo-accent)';
-    };
-    const _bLeave = () => {
-      backBtn.style.background = 'rgba(15,17,23,0.85)';
-      backBtn.style.color = 'var(--holo-accent)';
-      backBtn.style.borderColor = 'var(--holo-accent-dim)';
-    };
-    backBtn.addEventListener('mouseenter', _bHover);
-    backBtn.addEventListener('mouseleave', _bLeave);
-  }
-  if (fwdBtn) {
-    fwdBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (!_hasFwd) return;
-      _H.index += 1;
-      _navToTeam(_H.teams[_H.index]);
+    btn.addEventListener('mouseleave', () => {
+      btn.style.background = 'rgba(15,17,23,0.85)'; btn.style.color = 'var(--holo-accent)'; btn.style.borderColor = 'var(--holo-accent-dim)';
     });
-    fwdBtn.addEventListener('mouseenter', () => {
-      if (!_hasFwd) return;
-      fwdBtn.style.background = 'var(--holo-accent)';
-      fwdBtn.style.color = '#060b14';
-      fwdBtn.style.borderColor = 'var(--holo-accent)';
-    });
-    fwdBtn.addEventListener('mouseleave', () => {
-      fwdBtn.style.background = 'rgba(15,17,23,0.85)';
-      fwdBtn.style.color = 'var(--holo-accent)';
-      fwdBtn.style.borderColor = 'var(--holo-accent-dim)';
-    });
-  }
+  });
   function applyCollapsed(collapsed) {
     // Outer wrap stays horizontal regardless. The new "right" wrapper holds
     // stats + buttons. When expanded: right is a row (stats card row, then
@@ -49399,6 +49421,65 @@ function _removeDiamondField() {
   HOLO._diamondField = null;
 }
 
+// ── Diamond Back / Forward (step history) ──────────────────────────────
+// A step = the team shown + every What-If map. Snapshots are JSON copies so
+// restoring one can't be mutated by later edits.
+const _DIAMOND_WHATIF_KEYS = ['_WHATIF', '_WHATIF_RELEASED', '_WHATIF_CUT', '_WHATIF_BENCH',
+  '_WHATIF_PROSPECT_TRADED', '_WHATIF_PROSPECT_ACQUIRED', '_WHATIF_SP_ROLE',
+  '_WHATIF_ROTATION', '_WHATIF_BULLPEN'];
+function _diamondWhatIfSnapshot() {
+  const s = {};
+  _DIAMOND_WHATIF_KEYS.forEach(k => {
+    try { s[k] = window[k] == null ? null : JSON.parse(JSON.stringify(window[k])); } catch (_e) { s[k] = null; }
+  });
+  return s;
+}
+function _diamondRestoreStep(step) {
+  _DIAMOND_WHATIF_KEYS.forEach(k => {
+    const v = step.snap ? step.snap[k] : null;
+    window[k] = v == null ? undefined : JSON.parse(JSON.stringify(v));
+  });
+  window._DIAMOND_HISTORY_NAV_FLAG = true;   // this render replays a step — don't record it
+  const input = document.getElementById('holo-ai-query');
+  if (input) {
+    input.value = (typeof _teamDiamondRequery === 'function') ? _teamDiamondRequery(step.team) : (step.team + ' team');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
+function _diamondHistoryBack() {
+  const H = window._DIAMOND_HISTORY;
+  if (!H || !Array.isArray(H.steps) || H.index < 0) return;
+  if (H.index > 0) {
+    H.index -= 1;
+    _diamondRestoreStep(H.steps[H.index]);
+  } else {
+    // First step — back out of the diamond to the full constellation.
+    try { clearAIQuery(); } catch (_e) {}
+  }
+}
+function _diamondHistoryForward() {
+  const H = window._DIAMOND_HISTORY;
+  if (!H || !Array.isArray(H.steps) || H.index >= H.steps.length - 1) return;
+  H.index += 1;
+  _diamondRestoreStep(H.steps[H.index]);
+}
+// ⌘Z / Ctrl+Z = Back · ⌘⇧Z / Ctrl+Shift+Z / Ctrl+Y = Forward, while a diamond
+// is open. Text fields keep native undo — except the main search box when it
+// still holds the text the diamond rendered with (nothing new typed).
+document.addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+  const k = (e.key || '').toLowerCase();
+  if (k !== 'z' && k !== 'y') return;
+  if (!document.getElementById('holo-team-diamond-header')) return;
+  const t = e.target || {};
+  const tag = t.tagName || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) {
+    if (!(t.id === 'holo-ai-query' && t.value === window._DIAMOND_INPUT_AT_RENDER)) return;
+  }
+  e.preventDefault();
+  if (e.shiftKey || k === 'y') _diamondHistoryForward(); else _diamondHistoryBack();
+});
+
 function clearAIQuery(opts) {
   // opts.keepInput=true → tear down the visual state (pins, overlays, camera)
   // but leave whatever the user has typed in the AI query box intact. Used by
@@ -49408,8 +49489,10 @@ function clearAIQuery(opts) {
   // diamond they open should start a fresh history stack. (The Back button's
   // own internal reset handles the index-0 case, but Reset / Esc / normal
   // close paths come through here without touching history otherwise.)
-  if (window._DIAMOND_HISTORY) {
-    window._DIAMOND_HISTORY.teams = [];
+  // keepInput = mid-typing "couldn't parse" teardown, not an exit — keep the
+  // Back/Forward stack so ⌘Z still works after a typo.
+  if (window._DIAMOND_HISTORY && !keepInput) {
+    window._DIAMOND_HISTORY.steps = [];
     window._DIAMOND_HISTORY.index = -1;
   }
   // Tear down floating constellation overlays if present.
