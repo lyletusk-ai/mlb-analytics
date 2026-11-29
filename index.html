@@ -4496,6 +4496,17 @@ function computePitcherValue(name) {
   if ((!seasons || seasons.length === 0 || totalMlbIp < 40) && hasMilb) {
     const pp = _underlyingPitcherProjection(name, currentAge);
     if (pp) {
+      // The thin MLB sample counts, weighted by size (IP/(IP+120)) — a
+      // 15-IP September cameo with a 9.00 ERA no longer vanishes behind the
+      // minor-league line. MLB rate = WAR per 150 IP, clamped.
+      const mWar = (seasons || []).reduce((a, s) => a + (Number.isFinite(s.war) ? s.war : 0), 0);
+      if (totalMlbIp >= 5 && Number.isFinite(pp.proj5yr)) {
+        const w = totalMlbIp / (totalMlbIp + 120);
+        const rate150 = Math.max(-2, Math.min(4, mWar / totalMlbIp * 150));
+        const p5 = (1 - w) * pp.proj5yr + w * rate150 * 5;
+        pp.fv = pp.fv + (p5 - pp.proj5yr);
+        pp.proj5yr = p5;
+      }
       // Dampen MILB-only projections slightly — true talent uncertainty is
       // higher than 5-year Marcel suggests. Without this, sub-30-IP debut
       // arms with elite MILB stats can still leapfrog MLB-proven stars.
@@ -4512,9 +4523,12 @@ function computePitcherValue(name) {
   // WAR is a counting stat. Exclude tiny current-year samples (<40 IP) from
   // Marcel — they're too noisy and drag the weighted avg down unfairly.
   // Annualize partial 40-80 IP samples. Keep full-season data as-is.
+  // …except for ROOKIES (< 120 career IP): there, the small current-year
+  // sample IS the MLB record — dropping it let a 5.66-ERA debut read as if
+  // it never happened. It's still rate-regressed below, never annualized <30 IP.
   const rawWarSeasons = seasons.filter(s => {
     if (s.war == null) return false;
-    if (s.year === CURRENT_YEAR && s.ip < 40) return false;
+    if (s.year === CURRENT_YEAR && s.ip < 40 && totalMlbIp >= 120) return false;
     return true;
   });
   if (rawWarSeasons.length === 0) return null;
@@ -4545,7 +4559,14 @@ function computePitcherValue(name) {
   const FULL_SP_SEASON_IP = 150;
   const PARTIAL_IP_THRESHOLD = 120;
   const RATE_STAB_IP = 60;
-  const lgWarPerIp = (LEAGUE_AVG.war || 1.87) / (LEAGUE_AVG.ip || 117.2);
+  // Regression PRIOR scales with experience. An unproven arm used to be
+  // regressed all the way to a league-average STARTER (1.87 WAR), so a rookie
+  // with 33 IP and zero WAR projected as a mid-rotation piece (FV 11). Rookies
+  // now regress toward ~55% of that (a back-end/swingman level — roughly
+  // where projection systems put an unproven young arm), ramping linearly to
+  // the full league prior by 300 career IP. Veterans (300+ IP) are unchanged.
+  const _priorMult = 0.55 + 0.45 * Math.min(1, totalMlbIp / 300);
+  const lgWarPerIp = ((LEAGUE_AVG.war || 1.87) / (LEAGUE_AVG.ip || 117.2)) * _priorMult;
   function _regressedWar(warVal, ipVal) {
     const warPerIp = warVal / Math.max(ipVal, 1);
     const w = ipVal / (ipVal + RATE_STAB_IP);
@@ -4600,7 +4621,7 @@ function computePitcherValue(name) {
   // toward league average. Gilbert/Kirby with 500-700 IP now read at
   // their true production, not regressed to a mid-3 WAR baseline.
   const rel = totalIp / (totalIp + 90);
-  const lgWar = LEAGUE_AVG.war || 1.87;
+  const lgWar = (LEAGUE_AVG.war || 1.87) * _priorMult;   // experience-scaled prior (see _priorMult)
   const baseline = rel * weighted + (1 - rel) * lgWar;
 
   const curve = AGE_CURVES.war;
@@ -19021,6 +19042,22 @@ function _youngSmallSampleLift(name, baselineWar, age) {
   const w = mlbPa / 200;                                 // 0 → all neutral, 200 → all actual
   return Math.max(baselineWar, w * baselineWar + (1 - w) * 1.6);
 }
+// Thin MLB samples COUNT — weighted by size — instead of being ignored in
+// favor of the minor-league projection. Before this, a September call-up who
+// hit .423 OPS in 59 PA kept a pure-MiLB ~2-WAR baseline (FV 11+). Now the MLB
+// rate (WAR/600 PA) blends in at PA/(PA+300): 60 PA ≈ 17% weight, 150 PA ≈
+// 33%, 250 PA ≈ 45% — a small ugly debut nudges, a long one moves it. The
+// youngest (≤21) get PA/(PA+400): more benefit of the doubt. The rate is
+// clamped to [-1.5, +3.5] so neither a 40-PA slump nor a 40-PA heater
+// (luck either way) swings a five-year value by itself.
+function _mlbSampleBlend(seasons, milbWar, age) {
+  const pa = (seasons || []).reduce((a, s) => a + (Number.isFinite(s.pa) ? s.pa : 0), 0);
+  const war = (seasons || []).reduce((a, s) => a + (Number.isFinite(s.war) ? s.war : 0), 0);
+  if (!(pa >= 20) || !Number.isFinite(milbWar)) return { war: milbWar, applied: false };
+  const rate600 = Math.max(-1.5, Math.min(3.5, war / pa * 600));
+  const w = pa / (pa + (Number.isFinite(age) && age <= 21 ? 400 : 300));
+  return { war: (1 - w) * milbWar + w * rate600, applied: true, pa, rate600, w };
+}
 function _hitterValueFromBaseline(name, row, baselineWar, kind, signals) {
   // Shared projection back-end used by both the standard (MLB seasons)
   // path and the prospect-without-MLB-data path. Applies position
@@ -19033,8 +19070,10 @@ function _hitterValueFromBaseline(name, row, baselineWar, kind, signals) {
   function ageFactor(a) { return _hitterAgeFactor(a, youthBump, declineRate); }
   baselineWar = Math.max(-1, Math.min(8, baselineWar));
   // Young + thin-sample lift (rescues a top-prospect-aged hitter with a tiny,
-  // ugly MLB cup of coffee — e.g. Carson Williams). Only ever lifts.
-  baselineWar = _youngSmallSampleLift(name, baselineWar, age);
+  // ugly MLB cup of coffee — e.g. Carson Williams). Only ever lifts. Skipped
+  // when the MLB sample was already blended in by size (_mlbSampleBlend) —
+  // that blend IS the small-sample protection, and the lift would just undo it.
+  if (!(signals && signals.mlbBlend)) baselineWar = _youngSmallSampleLift(name, baselineWar, age);
   // ── TIER-BIAS CORRECTION (holdout-validated 2026-05) ────────────────
   // backtest_hitters.py revealed the projection systematically UNDER-
   // projects rookies (≤24 by avg -0.76 WAR), prime (-0.21), vet (-0.14).
@@ -19132,8 +19171,9 @@ function computeOFValue(name) {
       // least-proven signal. (This tiering used to run the other way, which
       // over-boosted young prospects' FV — Sam-Antonacci-type inflation.)
       const dampen = _age <= 22 ? 0.77 : _age <= 24 ? 0.79 : 0.81;
-      const dampened = proj.baselineWar * dampen;
-      return _hitterValueFromBaseline(name, row, dampened, 'OF', proj.signals);
+      const mb = _mlbSampleBlend(seasons, proj.baselineWar * dampen, _age);
+      return _hitterValueFromBaseline(name, row, mb.war, 'OF',
+        mb.applied ? Object.assign({}, proj.signals, { mlbBlend: mb }) : proj.signals);
     }
     if (!seasons.length) return null;
   }
@@ -22451,8 +22491,9 @@ function computeIFValue(name) {
     const proj = _underlyingHitterProjection(row, 'IF');
     if (proj && Number.isFinite(proj.baselineWar)) {
       const dampen = _age <= 22 ? 0.77 : _age <= 24 ? 0.79 : 0.81;
-      const dampened = proj.baselineWar * dampen;
-      return _hitterValueFromBaseline(name, row, dampened, 'IF', proj.signals);
+      const mb = _mlbSampleBlend(seasons, proj.baselineWar * dampen, _age);
+      return _hitterValueFromBaseline(name, row, mb.war, 'IF',
+        mb.applied ? Object.assign({}, proj.signals, { mlbBlend: mb }) : proj.signals);
     }
     if (!seasons.length) return null;
   }
