@@ -43119,6 +43119,25 @@ function _tmRecommend(targetName) {
   }
   TM.moves = TM.moves.filter(m => m.player !== targetName);   // fresh take on this target
   TM.moves.push({ player: targetName, from: seller, to: primary });
+  // Realistic mode: solve for a return BOTH clubs would take, with the same
+  // composition rules as the trade-away offers (the seller is the side
+  // shipping the target; the primary is the acquirer paying in pieces).
+  if (_tmRealism() === 'real') {
+    try {
+      const CBTl = (typeof CBT_THRESHOLDS !== 'undefined' && CBT_THRESHOLDS[2026]) ? CBT_THRESHOLDS[2026] : 244000000;
+      const ctx = { CBT: CBTl, dpw: (typeof DOLLAR_PER_WAR_MARKET !== 'undefined') ? DOLLAR_PER_WAR_MARKET : 10e6,
+        pPost: _tmPosture(seller), sPost: _tmPosture(primary),
+        pProf: _tmTeamPosProfile(seller), sProf: _tmTeamPosProfile(primary),
+        pPay: _tmTeamPayroll(seller), sPay: _tmTeamPayroll(primary) };
+      const ctl = (typeof _gmControlYears === 'function') ? _gmControlYears(targetName) : null;
+      const sol = _tmSolveReturn(seller, primary, targetName, ctx,
+        { realistic: true, rental: ctl != null && ctl <= 1, youthOnly: ctx.pPost === 'SELLER', userSide: 'receiver' });
+      if (sol && sol.pieces.length) {
+        sol.pieces.forEach(nm => { if (nm && !TM.moves.some(m => m.player === nm)) TM.moves.push({ player: nm, from: primary, to: seller }); });
+        return;
+      }
+    } catch (_e) {}
+  }
   let pkg = [], pros = [];
   try { if (typeof computeTradePackage === 'function') pkg = computeTradePackage(primary, targetName) || []; } catch (_e) {}
   const pkgFv = pkg.reduce((a, id) => a + _tmFv(id), 0);
@@ -43194,25 +43213,48 @@ function _tmDealCtx(primary, suitor) {
 // Candidate return pieces a suitor could send for `target`: non-core MLB bodies
 // (the best body at each position is protected, like computeTradePackage) plus
 // farm prospects, by FV desc. Capped so the combo search stays small.
-function _tmReturnPool(suitor, target) {
+function _tmReturnPool(suitor, target, opts) {
+  opts = opts || {};
+  const R = !!opts.realistic;
   const dealt = (typeof _committedOut === 'function') ? _committedOut(suitor) : new Set();
   const own = _tmNodes().filter(n => n && n.team === suitor && n.id !== target
     && n.kind !== 'prospect' && Number.isFinite(n.fv) && !dealt.has(n.id));
   const byPos = {}; own.forEach(n => { const k = n.position || n.role || '?'; (byPos[k] = byPos[k] || []).push(n); });
-  const core = new Set(); Object.values(byPos).forEach(g => { g.sort((a, b) => (b.fv || 0) - (a.fv || 0)); if (g[0]) core.add(g[0].id); });
-  const mlb = own.filter(n => !core.has(n.id) && (n.fv || 0) > -1).sort((a, b) => (b.fv || 0) - (a.fv || 0)).slice(0, 6);
+  const core = new Set();
+  Object.entries(byPos).forEach(([k, g]) => {
+    g.sort((a, b) => (b.fv || 0) - (a.fv || 0));
+    // Realistic: a team doesn't move a top-3 starter to add a bat; standard
+    // mode only shields the single best body at each spot.
+    g.slice(0, (R && k === 'SP') ? 3 : 1).forEach(n => core.add(n.id));
+  });
+  if (R) own.filter(n => n.role === 'RP').sort((a, b) => (b.fv || 0) - (a.fv || 0)).slice(0, 2).forEach(n => core.add(n.id));
+  const tFv = _tmFv(target);
+  const cap = Math.max(4, tFv * 1.1);   // no single piece worth more than the player coming back
+  let mlb = own.filter(n => !core.has(n.id) && (n.fv || 0) > -1);
+  if (R) {
+    mlb = mlb.filter(n => (n.fv || 0) <= cap && (n.fv || 0) >= 1);   // no zero-value throw-ins
+    if (opts.rental) mlb = mlb.filter(n => (n.fv || 0) < 8);                       // rentals fetch depth + prospects, not regulars
+    if (opts.youthOnly) mlb = mlb.filter(n => !Number.isFinite(n.age) || n.age <= 28); // rebuilders don't take back veterans
+  }
+  mlb = mlb.sort((a, b) => (b.fv || 0) - (a.fv || 0)).slice(0, 6);
   const pros = (typeof _tmProspectRows === 'function' ? _tmProspectRows(suitor) : [])
-    .filter(p => !dealt.has(p.id)).sort((a, b) => (b.fv || 0) - (a.fv || 0)).slice(0, 3);
+    .filter(p => !dealt.has(p.id) && (!R || ((p.fv || 0) <= cap && (p.fv || 0) >= 1)))
+    .sort((a, b) => (b.fv || 0) - (a.fv || 0)).slice(0, R ? 5 : 3);
   // Dedupe by name — a player can be in BOTH the MLB nodes and the prospect rows
   // (e.g. a rookie), which would otherwise let the combo search ship him twice
   // and double-count his FV into a deal that only LOOKS balanced.
   const out = mlb.concat(pros).map(n => n.id);
-  return out.filter((nm, i) => out.indexOf(nm) === i);
+  // Realistic bounds re-checked on _tmFv — the value the deal math uses. A
+  // player in BOTH lists (Luis De León: 0.4 as an MLB reliever, 4.8 as a
+  // prospect) otherwise passes on one FV and gets priced at the other.
+  return out.filter((nm, i) => out.indexOf(nm) === i && (!R || (_tmFv(nm) >= 1 && _tmFv(nm) <= cap)));
 }
 // Solve for the suitor return that BOTH sides accept. Bounded combo search over
 // the pool (<= 3 pieces); returns the most balanced accepted package, or null.
-function _tmSolveReturn(primary, suitor, target, ctx) {
-  const pool = _tmReturnPool(suitor, target);
+function _tmSolveReturn(primary, suitor, target, ctx, opts) {
+  opts = opts || {};
+  const R = !!opts.realistic;
+  const pool = _tmReturnPool(suitor, target, opts);
   if (!pool.length) return null;
   // Precompute each piece's adjusted contribution + salary (constant across
   // combos). Mirrors _tmAnalyze EXACTLY: primary receives pieces (side 'in')
@@ -43240,9 +43282,35 @@ function _tmSolveReturn(primary, suitor, target, ctx) {
     for (const i of idx) { inP += pc[i].inP; outS += pc[i].outS; sal += pc[i].sal; }
     const primaryNet = (inP - tOutP) + salTerm(sal - tSal, ctx.pPost, ctx.pPay);
     const suitorNet  = (tInS - outS) + salTerm(tSal - sal, ctx.sPost, ctx.sPay);
-    if (primaryNet < -_TM_FV_TOL || suitorNet < -_TM_FV_TOL) return;   // either side would reject
-    const clean = (primaryNet >= 0 && suitorNet >= 0) ? 2 : 0;          // prefer both-happy
-    const score = clean + Math.min(primaryNet, suitorNet) - 0.15 * idx.length;
+    let score;
+    if (R) {
+      // Realistic band: the OTHER club has to come out even or ahead (AI
+      // front offices don't knowingly lose a deal), while your side gets no
+      // windfall and may pay a small premium — the "accepts while losing
+      // 3.5 FV" deals are gone. opts.userSide says which side is yours.
+      const userNet  = opts.userSide === 'receiver' ? suitorNet : primaryNet;
+      const otherNet = opts.userSide === 'receiver' ? primaryNet : suitorNet;
+      if (otherNet < 0 || userNet < -2.0 || userNet > 2.5) return;
+      // Stars cost stars: on a convex (FV^1.5) scale the package must reach
+      // 70% of the target, so three FV-10 pieces can't buy an FV-26 player.
+      let q = 0; for (const i of idx) q += Math.pow(Math.max(0, _tmFv(pc[i].name)), 1.5);
+      if (q < 0.7 * Math.pow(Math.max(0, _tmFv(target)), 1.5)) return;
+      let style = 0;
+      for (const i of idx) {
+        const nm = pc[i].name, pros = _tmIsProspect(nm), age = _tmAge(nm), f = _tmFv(nm);
+        // Throw-ins (FV < 3) don't move a deal — count against padding a
+        // package with them; real pieces earn the style bonus by value.
+        if (f < 3) { style -= 0.25; continue; }
+        const w = Math.min(1, f / 6);
+        if (pros && ctx.sPost === 'BUYER') style += 0.35 * w;                       // contenders pay in prospects
+        if ((pros || (Number.isFinite(age) && age <= 26)) && ctx.pPost === 'SELLER') style += 0.35 * w;  // rebuilders want youth
+      }
+      score = style + Math.min(primaryNet, suitorNet) - 0.35 * Math.abs(primaryNet - suitorNet) - 0.3 * idx.length;
+    } else {
+      if (primaryNet < -_TM_FV_TOL || suitorNet < -_TM_FV_TOL) return;   // either side would reject
+      const clean = (primaryNet >= 0 && suitorNet >= 0) ? 2 : 0;          // prefer both-happy
+      score = clean + Math.min(primaryNet, suitorNet) - 0.15 * idx.length;
+    }
     if (score > bestScore) { bestScore = score; best = { pieces: idx.map(i => pc[i].name), primaryNet, suitorNet }; }
   };
   const rec = (start, k) => {
@@ -43255,12 +43323,40 @@ function _tmSolveReturn(primary, suitor, target, ctx) {
 // A few realistic, ACCEPTED offers for trading `playerName` away: rank suitors
 // by fit (contender / needs the spot / can fit the salary), solve each for an
 // accepted package, return up to `maxDeals` from distinct teams.
-function _tmSuggestAwayDeals(playerName, maxDeals) {
+// Offer realism: 'real' (default) applies the realistic band + composition
+// rules above; 'loose' is the original "anything the verdict accepts" search.
+function _tmRealism() {
+  if (!window._TM_REALISM) {
+    let v = null; try { v = localStorage.getItem('tm_realism'); } catch (_e) {}
+    window._TM_REALISM = (v === 'loose') ? 'loose' : 'real';
+  }
+  return window._TM_REALISM;
+}
+function _tmSetRealism(v) {
+  window._TM_REALISM = v === 'loose' ? 'loose' : 'real';
+  try { localStorage.setItem('tm_realism', window._TM_REALISM); } catch (_e) {}
+}
+// Realistic-mode suitor check: would `team` actually want `node`? Contenders
+// and bubble teams only, and only if it fills a hole or upgrades the spot.
+function _tmSuitorWants(team, node, post, prof) {
+  if (post === 'SELLER') return null;
+  const pos = node.position, fv = Number.isFinite(node.fv) ? node.fv : 0;
+  if (prof && prof.needs && prof.needs.has(pos)) return 'needs ' + pos;
+  const mine = _tmNodes().filter(n => n.team === team && n.kind !== 'prospect' && Number.isFinite(n.fv)
+    && (node.role === 'RP' ? n.role === 'RP' : n.position === pos)).map(n => n.fv).sort((a, b) => b - a);
+  const bar = node.role === 'SP' ? mine[2] : node.role === 'RP' ? mine[1] : mine[0];
+  if (bar == null || fv >= bar + 1) return 'upgrade at ' + (node.role === 'RP' ? 'RP' : pos);
+  return null;
+}
+function _tmSuggestAwayDeals(playerName, maxDeals, skip) {
   const TM = window._TM; if (!TM || !TM.teams || !TM.teams.length) return [];
   const primary = TM.teams[0];
   const node = _tmNode(playerName);
   if (!node || node.team !== primary) return [];
   maxDeals = maxDeals || 3;
+  skip = skip || 0;
+  const R = _tmRealism() === 'real';
+  const ctl = (typeof _gmControlYears === 'function') ? _gmControlYears(playerName) : null;
   const pos = node.position;
   const CBTl = (typeof CBT_THRESHOLDS !== 'undefined' && CBT_THRESHOLDS[2026]) ? CBT_THRESHOLDS[2026] : 244000000;
   const sal = _tmSalary(playerName);
@@ -43276,16 +43372,20 @@ function _tmSuggestAwayDeals(playerName, maxDeals) {
   const pPost = post(primary), pProf = _tmTeamPosProfile(primary), pPay = pay(primary);
   const dpw = (typeof DOLLAR_PER_WAR_MARKET !== 'undefined') ? DOLLAR_PER_WAR_MARKET : 10e6;
   const deals = [];
+  const opts = { realistic: R, rental: ctl != null && ctl <= 1, youthOnly: pPost === 'SELLER', userSide: 'sender' };
   for (const r of ranked) {
-    if (deals.length >= maxDeals) break;
-    let sol = null;
+    if (deals.length >= skip + maxDeals) break;
+    let sol = null, why = null;
     try {
-      const ctx = { CBT: CBTl, dpw: dpw, pPost: pPost, sPost: post(r.team), pProf: pProf, sProf: _tmTeamPosProfile(r.team), pPay: pPay, sPay: pay(r.team) };
-      sol = _tmSolveReturn(primary, r.team, playerName, ctx);
+      const sProf = _tmTeamPosProfile(r.team);
+      if (R) { why = _tmSuitorWants(r.team, node, post(r.team), sProf); if (!why) continue; }
+      const ctx = { CBT: CBTl, dpw: dpw, pPost: pPost, sPost: post(r.team), pProf: pProf, sProf: sProf, pPay: pPay, sPay: pay(r.team) };
+      sol = _tmSolveReturn(primary, r.team, playerName, ctx, opts);
     } catch (_e) {}
-    if (sol && sol.pieces.length) deals.push({ suitor: r.team, fit: r.fit, pieces: sol.pieces, primaryNet: sol.primaryNet, suitorNet: sol.suitorNet });
+    if (sol && sol.pieces.length) deals.push({ suitor: r.team, fit: r.fit, pieces: sol.pieces, primaryNet: sol.primaryNet, suitorNet: sol.suitorNet,
+      why: why, posture: post(r.team) });
   }
-  return deals;
+  return deals.slice(skip, skip + maxDeals);
 }
 // Commit a chosen offer into the Trade Machine state (player out → suitor; the
 // solved return pieces back to the primary), as a clean 2-team deal.
@@ -43468,6 +43568,9 @@ function renderTradeMachinePanel(seedTeam) {
   panel.innerHTML = `
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
       <div style="flex:1;display:flex;align-items:center;gap:9px"><span style="font:700 15px var(--sans);color:#6fd3f5;letter-spacing:0.02em">Trade Machine</span>${_liveStampHtml()}</div>
+      <div id="tm-realism" title="How offers are generated. REALISTIC: the other club must come out even or ahead, contenders keep their top-3 starters, top relievers and everyday regulars, no single piece outvalues the player, rentals fetch prospects, rebuilders want youth. LOOSE: any package the accept/reject verdict passes." style="display:flex;border:1px solid rgba(126,168,112,0.45);border-radius:4px;overflow:hidden">
+        ${[['real', 'Realistic'], ['loose', 'Loose']].map(([k, lbl]) => `<span class="tm-realism-opt" data-mode="${k}" style="cursor:pointer;font:600 9px var(--mono);letter-spacing:0.08em;text-transform:uppercase;padding:4px 8px;${_tmRealism() === k ? 'background:rgba(126,168,112,0.22);color:#9fd08f' : 'color:var(--holo-text-dim)'}">${lbl}</span>`).join('')}
+      </div>
       ${TM.teams.length < 4 ? `<button id="tm-addteam" style="background:rgba(111,211,245,0.14);border:1px solid rgba(111,211,245,0.5);color:#6fd3f5;font:600 9px var(--mono);letter-spacing:0.08em;padding:4px 9px;border-radius:4px;cursor:pointer;text-transform:uppercase">+ Team</button>` : ''}
       ${!TM.moves.length ? '' : (denied
         ? `<span title="The other side won't accept this deal — even it up, or override to force it through" style="background:rgba(217,107,107,0.13);border:1px solid rgba(217,107,107,0.5);color:#d96b6b;font:600 9px var(--mono);letter-spacing:0.08em;padding:4px 9px;border-radius:4px;text-transform:uppercase">&#10007; Denied</span>
@@ -43505,6 +43608,9 @@ function renderTradeMachinePanel(seedTeam) {
   if (closeEl) closeEl.addEventListener('click', () => { const p = document.getElementById('holo-trade-machine'); if (p) p.remove(); });
   const resetBtn = panel.querySelector('#tm-reset');
   if (resetBtn) resetBtn.addEventListener('click', () => { TM.moves = []; rerender(); });
+  panel.querySelectorAll('.tm-realism-opt').forEach(o => o.addEventListener('click', () => {
+    _tmSetRealism(o.getAttribute('data-mode')); rerender();
+  }));
   // Commit the trade to the What-If ledger. Used by both the normal Apply
   // (accepted deals) and the Override (force a denied deal through anyway).
   const _doApply = () => {
@@ -43559,15 +43665,108 @@ function renderTradeMachinePanel(seedTeam) {
     { key: 'ALL', label: 'All',   match: () => true },
     { key: 'PR',  label: 'Prosp', match: (p, n) => (n && (n.role === 'PR' || n.kind === 'prospect')), accent: '#b491f5' },
     { key: 'C',   label: 'C',     match: p => p === 'C' },
-    { key: 'IF',  label: 'IF',    match: p => ['1B','2B','3B','SS','IF'].indexOf(p) >= 0 },
-    { key: 'OF',  label: 'OF',    match: p => ['LF','CF','RF','OF','DH'].indexOf(p) >= 0 },
+    { key: '1B',  label: '1B',    match: p => p === '1B' },
+    { key: '2B',  label: '2B',    match: p => p === '2B' },
+    { key: '3B',  label: '3B',    match: p => p === '3B' },
+    { key: 'SS',  label: 'SS',    match: p => p === 'SS' },
+    { key: 'IF',  label: 'All IF', match: p => ['1B','2B','3B','SS','IF'].indexOf(p) >= 0 },
+    { key: 'LF',  label: 'LF',    match: p => p === 'LF' },
+    { key: 'CF',  label: 'CF',    match: p => p === 'CF' },
+    { key: 'RF',  label: 'RF',    match: p => p === 'RF' },
+    { key: 'OF',  label: 'All OF', match: p => ['LF','CF','RF','OF'].indexOf(p) >= 0 },
+    { key: 'DH',  label: 'DH',    match: p => p === 'DH' },
     { key: 'SP',  label: 'SP',    match: p => p === 'SP' || p === 'RHP' || p === 'LHP' },
-    { key: 'RP',  label: 'RP',    match: p => p === 'RP' || p === 'CLOSER' || p === 'SETUP' || p === 'MIDDLE' || p === 'DEPTH' },
+    // Reliever nodes carry CL / SU / MR as their position (role 'RP') — the
+    // old list only matched RP/CLOSER/SETUP…, so this chip showed nobody.
+    { key: 'RP',  label: 'RP',    match: (p, n) => ['RP','CL','SU','MR','CLOSER','SETUP','MIDDLE','DEPTH'].indexOf(p) >= 0 || (n && n.role === 'RP') },
   ];
   function _tmPosOfNode(n) {
     // Prefer the more specific `position` (e.g. SS, RHP) over `role` (SP/RP);
     // upper-cases so match logic doesn't have to worry about casing.
     return String(n.position || n.role || '').toUpperCase();
+  }
+  // ── Sort + detail line, shared by the ACQUIRE / TRADE AWAY / + add lists ──
+  // One sort for all three (window-scoped so it survives rerenders). 'fit'
+  // keeps each list's own order (realistic targets / tradeability / FV).
+  const _TM_SORT = (window._TM_SORT = window._TM_SORT || { key: 'fit', dir: -1 });
+  const _POS_ORDER = ['C','1B','2B','3B','SS','IF','LF','CF','RF','OF','DH','SP','CL','SU','MR','RP'];
+  const _projWarMemo = (window._TM_PROJWAR = window._TM_PROJWAR || {});
+  function _tmProjWar(n) {
+    // Projected WAR per season (the FV model's 5-yr projection ÷ 5) — one
+    // consistent scale for every player, unlike the CSVs' mixed WAR columns.
+    if (!n || n.kind === 'prospect' || n.role === 'PR') return NaN;
+    if (n.id in _projWarMemo) return _projWarMemo[n.id];
+    let v = null;
+    try {
+      v = (n.role === 'SP' || n.role === 'RP') ? computePitcherValue(n.id)
+        : (n.role === 'OF') ? computeOFValue(n.id) : computeIFValue(n.id);
+    } catch (_e) {}
+    return (_projWarMemo[n.id] = (v && Number.isFinite(v.proj5yr)) ? v.proj5yr / 5 : NaN);
+  }
+  function _tmCtl(n) {
+    if (!n) return NaN;
+    if (n.kind === 'prospect' || n.role === 'PR') return 6;
+    const c = (typeof _gmControlYears === 'function') ? _gmControlYears(n.id) : null;
+    return Number.isFinite(c) ? c : NaN;
+  }
+  const _SORTS = [
+    { key: 'fit', label: 'Best fit' },
+    { key: 'fv',  label: 'FV',      dir: -1, val: n => n.fv },
+    { key: 'age', label: 'Age',     dir:  1, val: n => _tmAge(n.id) },
+    { key: 'war', label: 'WAR',     dir: -1, val: n => _tmProjWar(n) },
+    { key: 'aav', label: '$',       dir: -1, val: n => (n.kind === 'prospect' || n.role === 'PR') ? NaN : _tmSalary(n.id) },
+    { key: 'ctl', label: 'Control', dir: -1, val: n => _tmCtl(n) },
+    { key: 'pos', label: 'Pos',     dir:  1, val: n => { const i = _POS_ORDER.indexOf(_tmPosOfNode(n)); return i < 0 ? 99 : i; } },
+  ];
+  // Sort any list by the active key; `nodeOf` maps an item to its node.
+  function _tmSortList(list, nodeOf) {
+    const s = _SORTS.find(x => x.key === _TM_SORT.key);
+    if (!s || !s.val) return list;
+    const get = nodeOf || (x => x);
+    return list.map((x, i) => ({ x, i, v: s.val(get(x)) }))
+      .sort((a, b) => {
+        const av = Number.isFinite(a.v), bv = Number.isFinite(b.v);
+        if (av !== bv) return av ? -1 : 1;                 // missing values sink
+        if (av && a.v !== b.v) return (a.v - b.v) * _TM_SORT.dir;
+        return ((get(b.x).fv || 0) - (get(a.x).fv || 0)) || (a.i - b.i);
+      }).map(o => o.x);
+  }
+  function _sortRowFor() {
+    return '<div class="tm-sort-chips" style="display:flex;flex-wrap:wrap;align-items:center;gap:3px;padding:4px 8px 5px;border-bottom:1px solid rgba(255,255,255,0.08);background:rgba(0,0,0,0.18)">'
+      + '<span style="font:700 7.5px var(--mono);letter-spacing:0.1em;color:var(--holo-text-dim);margin-right:2px">SORT</span>'
+      + _SORTS.map(s => {
+          const on = s.key === _TM_SORT.key;
+          const arrow = on && s.val ? (_TM_SORT.dir < 0 ? ' &#8595;' : ' &#8593;') : '';
+          return '<span class="tm-sort-chip" data-sort="' + s.key + '" onmousedown="event.preventDefault()" '
+            + 'style="cursor:pointer;padding:2px 7px;border-radius:9px;font:600 8.5px var(--mono);letter-spacing:0.05em;text-transform:uppercase;'
+            + (on ? 'background:rgba(250,204,21,0.16);color:#facc15;border:1px solid rgba(250,204,21,0.5)'
+                  : 'background:rgba(255,255,255,0.04);color:var(--holo-text-dim);border:1px solid rgba(255,255,255,0.10)')
+            + '">' + s.label + arrow + '</span>';
+        }).join('')
+      + '</div>';
+  }
+  // Click a sort chip: new key → its natural direction; same key → flip.
+  function _bindSortChips(root, redraw) {
+    root.querySelectorAll('.tm-sort-chip').forEach(c => c.addEventListener('click', e => {
+      e.stopPropagation();
+      const k = c.getAttribute('data-sort'), s = _SORTS.find(x => x.key === k) || _SORTS[0];
+      if (_TM_SORT.key === k && s.val) _TM_SORT.dir = -_TM_SORT.dir;
+      else { _TM_SORT.key = k; _TM_SORT.dir = s.dir || -1; }
+      redraw();
+    }));
+  }
+  // "3B · 27y · 2.8 WAR/yr · $20.0M · 7y ctl" under each name.
+  function _tmMetaLine(n) {
+    const bits = [];
+    const pos = n.position || n.role; if (pos && pos !== 'PR') bits.push(pos);
+    const age = _tmAge(n.id); if (Number.isFinite(age)) bits.push(age + 'y');
+    if (n.kind === 'prospect' || n.role === 'PR') bits.push('prospect');
+    else {
+      const w = _tmProjWar(n); if (Number.isFinite(w)) bits.push(w.toFixed(1) + ' WAR/yr');
+      const s = _tmSalary(n.id); if (s > 0) bits.push(_tmMoney(s));
+      const c = _tmCtl(n); if (Number.isFinite(c)) bits.push(c <= 1 ? 'expiring' : c + 'y ctl');
+    }
+    return '<div style="font:400 9px var(--mono);color:var(--holo-text-dim);margin-top:2px;letter-spacing:0.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(bits.join(' · ')) + '</div>';
   }
   panel.querySelectorAll('.tm-add').forEach(inp => {
     const idx = +inp.getAttribute('data-idx');
@@ -43577,7 +43776,7 @@ function renderTradeMachinePanel(seedTeam) {
     let _addShownAt = 0;
     const _wrap = inner => `<div style="position:absolute;z-index:6;left:0;right:0;background:#11151c;border:1px solid rgba(111,211,245,0.4);border-radius:5px;margin-top:2px;box-shadow:0 8px 22px rgba(0,0,0,0.6);max-height:360px;overflow-y:auto">${inner}</div>`;
     const _head = txt => `<div style="padding:5px 8px 4px;font:700 8px var(--mono);letter-spacing:0.12em;text-transform:uppercase;color:var(--holo-text-dim);border-bottom:1px solid rgba(255,255,255,0.08)">${txt}</div>`;
-    const _row = n => `<div class="tm-pick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><span style="flex:1;min-width:0;font:500 11.5px var(--sans);color:var(--holo-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(n.name || n.id)}</span><span style="font:400 8.5px var(--mono);color:var(--holo-text-dim)">${esc(n.position || n.role || '')}</span><span style="flex:0 0 26px;text-align:right;font:600 10px var(--mono);color:${fvCol(n.fv)}">${Number.isFinite(n.fv) ? n.fv.toFixed(0) : '—'}</span></div>`;
+    const _row = n => `<div class="tm-pick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="padding:5px 8px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><div style="display:flex;align-items:center;gap:6px"><span style="flex:1;min-width:0;font:500 11.5px var(--sans);color:var(--holo-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(n.name || n.id)}</span><span style="flex:0 0 26px;text-align:right;font:600 10px var(--mono);color:${fvCol(n.fv)}">${Number.isFinite(n.fv) ? n.fv.toFixed(0) : '—'}</span></div>${_tmMetaLine(n)}</div>`;
     // Chip row rendered inside the dropdown header — clicking a chip
     // updates the per-idx filter and re-runs showAdd/showFiltered to
     // narrow the visible pool. onmousedown preventDefault is CRITICAL:
@@ -43606,7 +43805,7 @@ function renderTradeMachinePanel(seedTeam) {
               + 'background:' + bg + ';color:' + fg + ';border:1px solid ' + bd + '">'
               + g.label + '</span>';
           }).join('')
-        + '</div>';
+        + '</div>' + _sortRowFor();
     };
     const _avail = (q) => {
       const taken = {}; TM.moves.forEach(m => { taken[m.player] = 1; });
@@ -43620,12 +43819,15 @@ function renderTradeMachinePanel(seedTeam) {
       const active = _TM_ADD_FILTER[idx] || 'ALL';
       const grp = _POS_GROUPS.find(g => g.key === active) || _POS_GROUPS[0];
       const posFiltered = list.filter(n => grp.match(_tmPosOfNode(n), n));
-      return posFiltered.filter(n => !q || String(n.id).toLowerCase().indexOf(q) !== -1)
-        .sort((x, y) => (y.fv || 0) - (x.fv || 0));
+      return _tmSortList(posFiltered.filter(n => !q || String(n.id).toLowerCase().indexOf(q) !== -1)
+        .sort((x, y) => (y.fv || 0) - (x.fv || 0)));
     };
     // Bind BOTH the player-pick rows AND the chip-row (chip click → set
     // filter + re-render the dropdown).
     const _bind = () => {
+      // Sort chip → re-run the current view (the input handler handles both
+      // the roster list and a typed search).
+      _bindSortChips(resBox, () => inp.dispatchEvent(new Event('input')));
       resBox.querySelectorAll('.tm-pick').forEach(r => r.addEventListener('click', () => {
         const name = r.getAttribute('data-name');
         const dest = TM.teams.find(x => x !== t) || TM.teams[0];
@@ -43725,6 +43927,7 @@ function renderTradeMachinePanel(seedTeam) {
   const acqRes = panel.querySelector('#tm-acquire-res');
   if (acq && acqRes) {
     const bindAcq = () => {
+      _bindSortChips(acqRes, () => { const q = (acq.value || '').trim().toLowerCase(); if (q.length < 2) showAcqSug(); else runAcqSearch(q); });
       acqRes.querySelectorAll('.tm-acqpick').forEach(r => r.addEventListener('click', () => { _tmRecommend(r.getAttribute('data-name')); rerender(); }));
       acqRes.querySelectorAll('.tm-inp-chip').forEach(c => c.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -43733,20 +43936,37 @@ function renderTradeMachinePanel(seedTeam) {
         if (q.length < 2) showAcqSug(); else runAcqSearch(q);
       }));
     };
-    const acqRow = (n, needPos) => `<div class="tm-acqpick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="padding:5px 9px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><div style="display:flex;align-items:center;gap:6px">${_nameCell(n)}<span style="font:400 9px var(--mono);color:var(--holo-text-dim)">${esc(_tmTok(n.team))}</span>${_fvCell(n.fv)}</div>${needPos ? `<div style="margin-top:3px">${_chip('fills ' + needPos, '#7ea870')}</div>` : ''}</div>`;
+    const acqRow = (n, needPos) => `<div class="tm-acqpick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="padding:5px 9px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><div style="display:flex;align-items:center;gap:6px">${_nameCell(n)}<span style="font:400 9px var(--mono);color:var(--holo-text-dim)">${esc(_tmTok(n.team))}</span>${_fvCell(n.fv)}</div>${_tmMetaLine(n)}${needPos ? `<div style="margin-top:3px">${_chip('fills ' + needPos, '#7ea870')}</div>` : ''}</div>`;
     let _acqShownAt = 0;
     const showAcqSug = () => {
       // Bumped 8 → 40. Dropdown scrolls; the previous 8-cap was cutting
       // out realistic targets the user couldn't otherwise see.
-      let sug = [];
-      try { sug = (typeof _tmAcquireSuggestions === 'function') ? _tmAcquireSuggestions(TM.teams[0], 40) : []; } catch (_e) {}
-      // Apply position filter chip
-      sug = sug.filter(s => _passesFilter(s.node, _TM_ACQ_FILTER));
-      const chips = _chipRowFor(_TM_ACQ_FILTER);
-      if (!sug.length) {
-        acqRes.innerHTML = _ddWrap('rgba(111,211,245,0.45)', _ddHead('Available targets &middot; realistic gets') + chips + '<div style="padding:6px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim)">No targets in this position.</div>');
+      let sug = [], headTxt = 'Available targets &middot; realistic gets';
+      if (_TM_SORT.key === 'fit') {
+        try { sug = (typeof _tmAcquireSuggestions === 'function') ? _tmAcquireSuggestions(TM.teams[0], 40) : []; } catch (_e) {}
+        sug = sug.filter(s => _passesFilter(s.node, _TM_ACQ_FILTER));
       } else {
-        acqRes.innerHTML = _ddWrap('rgba(111,211,245,0.45)', _ddHead('Available targets &middot; realistic gets') + chips + sug.map(s => acqRow(s.node, s.needFit ? s.node.position : null)).join(''));
+        // Any other sort = browsing: every MLB player on another club at the
+        // chosen position (farm prospects too when PROSP is the filter).
+        const taken = {}; TM.moves.forEach(m => { taken[m.player] = 1; });
+        let pool = _tmNodes().filter(n => n.team !== TM.teams[0] && n.team !== 'Free Agent' && n.kind !== 'prospect'
+          && n.role !== 'PR' && Number.isFinite(n.fv) && !taken[n.id]);
+        if (_TM_ACQ_FILTER.key === 'PR' && typeof PROSPECTS !== 'undefined' && Array.isArray(PROSPECTS)) {
+          const canon = a => (typeof _canonTeam === 'function') ? _canonTeam(a) : a;
+          pool = PROSPECTS.filter(p => p && p.name && canon(p.org) !== canon(TM.teams[0]) && !taken[p.name])
+            .map(p => ({ id: p.name, name: p.name, team: canon(p.org), position: p.pos || '', role: 'PR', kind: 'prospect', fv: Number.isFinite(p.fv) ? p.fv : 0, age: p.age }));
+        }
+        pool = pool.filter(n => _passesFilter(n, _TM_ACQ_FILTER)).sort((x, y) => (y.fv || 0) - (x.fv || 0)).slice(0, 250);
+        sug = pool.map(n => ({ node: n }));
+        const sl = (_SORTS.find(s => s.key === _TM_SORT.key) || {}).label || '';
+        headTxt = 'All ' + (_TM_ACQ_FILTER.key === 'ALL' ? 'players' : esc((_POS_GROUPS.find(g => g.key === _TM_ACQ_FILTER.key) || {}).label || '')) + ' &middot; by ' + esc(sl);
+      }
+      sug = _tmSortList(sug, s => s.node).slice(0, 60);
+      const chips = _chipRowFor(_TM_ACQ_FILTER) + _sortRowFor();
+      if (!sug.length) {
+        acqRes.innerHTML = _ddWrap('rgba(111,211,245,0.45)', _ddHead(headTxt) + chips + '<div style="padding:6px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim)">No targets in this position.</div>');
+      } else {
+        acqRes.innerHTML = _ddWrap('rgba(111,211,245,0.45)', _ddHead(headTxt) + chips + sug.map(s => acqRow(s.node, s.needFit ? s.node.position : null)).join(''));
       }
       _acqShownAt = Date.now();
       bindAcq();
@@ -43770,10 +43990,11 @@ function renderTradeMachinePanel(seedTeam) {
           matches.push({ id: p.name, name: p.name, team: canon(p.org), position: p.pos || '', role: 'PR', kind: 'prospect', fv: Number.isFinite(p.fv) ? p.fv : 0 });
         });
       }
-      // Apply position filter chip
+      // Apply position filter chip, then the active sort (pre-trimmed by FV
+      // so a 2-letter query doesn't value-model the whole league).
       matches = matches.filter(n => _passesFilter(n, _TM_ACQ_FILTER));
-      matches = matches.sort((x, y) => (y.fv || 0) - (x.fv || 0)).slice(0, 40);
-      const chips = _chipRowFor(_TM_ACQ_FILTER);
+      matches = _tmSortList(matches.sort((x, y) => (y.fv || 0) - (x.fv || 0)).slice(0, 150)).slice(0, 40);
+      const chips = _chipRowFor(_TM_ACQ_FILTER) + _sortRowFor();
       acqRes.innerHTML = matches.length
         ? _ddWrap('rgba(111,211,245,0.45)', chips + matches.map(n => acqRow(n, null)).join(''))
         : _ddWrap('rgba(111,211,245,0.45)', chips + '<div style="padding:6px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim)">No player matches this filter.</div>');
@@ -43798,30 +44019,56 @@ function renderTradeMachinePanel(seedTeam) {
   if (away && awayRes) {
     // Pick a player to move → show a FEW realistic offers (different teams) that
     // each side ACCEPTS; pick one to load it. (No more single rejected deal.)
-    const showAwayOffers = (name) => {
+    const showAwayOffers = (name, skip) => {
+      skip = skip || 0;
+      const real = _tmRealism() === 'real';
       let deals = [];
-      try { deals = (typeof _tmSuggestAwayDeals === 'function') ? _tmSuggestAwayDeals(name, 3) : []; } catch (_e) {}
+      try { deals = (typeof _tmSuggestAwayDeals === 'function') ? _tmSuggestAwayDeals(name, 3, skip) : []; } catch (_e) {}
+      if (!deals.length && skip) { showAwayOffers(name, 0); return; }   // ran out — wrap to the first set
+      // Header: which mode made these, a one-click switch, and "more offers".
+      const modeLink = `<span class="tm-offer-mode" onmousedown="event.preventDefault()" title="Switch offer style" style="cursor:pointer;color:${real ? '#9fd08f' : '#facc15'};text-decoration:underline dotted">${real ? 'realistic' : 'loose'}</span>`;
+      const head = `<div style="display:flex;align-items:center;gap:8px;padding:5px 9px 4px;border-bottom:1px solid rgba(255,255,255,0.08);font:700 8px var(--mono);letter-spacing:0.12em;color:var(--holo-text-dim);text-transform:uppercase">
+          <span style="flex:1;min-width:0">${modeLink} offers for ${esc(name)} &middot; pick one</span>
+          ${deals.length ? `<span class="tm-offer-more" onmousedown="event.preventDefault()" style="cursor:pointer;color:#6fd3f5">&#8635; more offers</span>` : ''}
+        </div>`;
+      const bindHead = () => {
+        const m = awayRes.querySelector('.tm-offer-mode');
+        if (m) m.addEventListener('click', e => { e.stopPropagation(); _tmSetRealism(real ? 'loose' : 'real'); showAwayOffers(name, 0);
+          const t = panel.querySelector('#tm-realism'); if (t) t.querySelectorAll('.tm-realism-opt').forEach(o => {
+            const on = o.getAttribute('data-mode') === _tmRealism();
+            o.style.background = on ? 'rgba(126,168,112,0.22)' : ''; o.style.color = on ? '#9fd08f' : 'var(--holo-text-dim)'; }); });
+        const more = awayRes.querySelector('.tm-offer-more');
+        if (more) more.addEventListener('click', e => { e.stopPropagation(); showAwayOffers(name, skip + 3); });
+      };
       if (!deals.length) {
-        awayRes.innerHTML = _ddNote('rgba(251,146,60,0.45)', 'No clean (accepted) offer found for ' + esc(name) + ' — try the Matchmaker, or add pieces manually.');
+        awayRes.innerHTML = _ddWrap('rgba(251,146,60,0.45)', head + `<div style="padding:7px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim);line-height:1.45">${real
+          ? 'No club that needs ' + esc(name) + ' has a realistic package for him right now. Switch to <strong>loose</strong> to see any deal the verdict accepts, or build one by hand.'
+          : 'No clean (accepted) offer found for ' + esc(name) + ' — add pieces manually.'}</div>`);
+        bindHead();
         return;
       }
       const offerRow = (d) => {
-        const back = d.pieces.map(p => esc(p) + ' <span style="color:' + fvCol(_tmFv(p)) + ';font:600 9px var(--mono)">' + _tmFv(p).toFixed(0) + '</span>').join('  +  ');
+        const back = d.pieces.map(p => esc(p) + ' <span style="color:' + fvCol(_tmFv(p)) + ';font:600 9px var(--mono)">' + _tmFv(p).toFixed(0) + '</span>'
+          + (_tmIsProspect(p) ? ' <span style="font:600 7px var(--mono);color:#b491f5">PROSP</span>' : '')).join('  +  ');
+        const tags = real ? [d.posture === 'BUYER' ? _chip('contender', '#6fd3f5') : _chip('bubble team', '#9aa3b2'), d.why ? _chip(d.why, '#7ea870') : ''].join('') : '';
         return `<div class="tm-offerpick" data-name="${esc(name)}" data-suitor="${esc(d.suitor)}" data-pieces="${esc(d.pieces.join('|'))}" onmousedown="event.preventDefault()" style="padding:7px 9px;cursor:pointer;border-top:1px solid rgba(255,255,255,0.05)" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'">
             <div style="display:flex;align-items:center;gap:6px">
-              <span style="flex:1;min-width:0;font:600 11px var(--sans);color:${tcOf(d.suitor)};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(_tmTok(d.suitor))}</span>
+              <span style="flex:0 1 auto;min-width:0;font:600 11px var(--sans);color:${tcOf(d.suitor)};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(_tmTok(d.suitor))}</span>
+              <span style="flex:1;display:flex;gap:4px;flex-wrap:wrap">${tags}</span>
               <span style="flex:0 0 auto;font:700 7.5px var(--mono);letter-spacing:0.05em;color:#7ea870;background:rgba(126,168,112,0.14);border:1px solid rgba(126,168,112,0.4);padding:1px 5px;border-radius:3px">&#10003; ACCEPTS</span>
             </div>
             <div style="font:400 10px var(--sans);color:var(--holo-text-dim);margin-top:3px">you get: ${back}</div>
           </div>`;
       };
-      awayRes.innerHTML = _ddWrap('rgba(251,146,60,0.45)', _ddHead('Realistic offers for ' + esc(name) + ' &middot; pick one') + deals.map(offerRow).join(''));
+      awayRes.innerHTML = _ddWrap('rgba(251,146,60,0.45)', head + deals.map(offerRow).join(''));
+      bindHead();
       awayRes.querySelectorAll('.tm-offerpick').forEach(r => r.addEventListener('click', () => {
         try { _tmCommitAwayDeal(r.getAttribute('data-name'), r.getAttribute('data-suitor'), (r.getAttribute('data-pieces') || '').split('|').filter(Boolean)); } catch (_e) {}
         rerender();
       }));
     };
     const bindAway = () => {
+      _bindSortChips(awayRes, () => { const q = (away.value || '').trim().toLowerCase(); if (q.length < 2) showAwayCand(); else runAwaySearch(q); });
       awayRes.querySelectorAll('.tm-awaypick').forEach(r => r.addEventListener('click', () => { showAwayOffers(r.getAttribute('data-name')); }));
       awayRes.querySelectorAll('.tm-inp-chip').forEach(c => c.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -43830,17 +44077,29 @@ function renderTradeMachinePanel(seedTeam) {
         if (q.length < 2) showAwayCand(); else runAwaySearch(q);
       }));
     };
-    const awayRow = (n, reasons) => `<div class="tm-awaypick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="padding:5px 9px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><div style="display:flex;align-items:center;gap:6px">${_nameCell(n)}<span style="font:400 9px var(--mono);color:var(--holo-text-dim)">${esc(n.position || '')}</span>${_fvCell(n.fv)}</div>${reasons && reasons.length ? `<div style="display:flex;gap:4px;margin-top:3px;flex-wrap:wrap">${_reasonChips(reasons)}</div>` : ''}</div>`;
+    const awayRow = (n, reasons) => `<div class="tm-awaypick" data-name="${esc(n.id)}" onmousedown="event.preventDefault()" style="padding:5px 9px;cursor:pointer" onmouseover="this.style.background='rgba(255,255,255,0.08)'" onmouseout="this.style.background='transparent'"><div style="display:flex;align-items:center;gap:6px">${_nameCell(n)}${_fvCell(n.fv)}</div>${_tmMetaLine(n)}${reasons && reasons.length ? `<div style="display:flex;gap:4px;margin-top:3px;flex-wrap:wrap">${_reasonChips(reasons)}</div>` : ''}</div>`;
     let _awayShownAt = 0;
     const showAwayCand = () => {
       // Bumped 8 → 40. Screenshot showed only ~7 players in this dropdown
       // — the primary's full trade-eligible roster is much larger and the
       // dropdown scrolls, so no reason to hard-cap.
       let cands = [];
-      try { cands = (typeof _tmTradeCandidates === 'function') ? _tmTradeCandidates(TM.teams[0], 40) : []; } catch (_e) {}
-      cands = cands.filter(c => _passesFilter(c.node, _TM_AWAY_FILTER));
-      const chips = _chipRowFor(_TM_AWAY_FILTER);
-      const head = _ddHead('Trade candidates &middot; ' + esc(_tmTok(TM.teams[0])));
+      if (_TM_SORT.key === 'fit') {
+        try { cands = (typeof _tmTradeCandidates === 'function') ? _tmTradeCandidates(TM.teams[0], 40) : []; } catch (_e) {}
+      } else {
+        // Any other sort = browse your WHOLE roster (+ farm), not just the
+        // tradeability shortlist.
+        const taken = {}; TM.moves.forEach(m => { taken[m.player] = 1; });
+        const dealt = (typeof _committedOut === 'function') ? _committedOut(TM.teams[0]) : new Set();
+        const seen = {};
+        _tmNodes().filter(n => n.team === TM.teams[0] && n.kind !== 'prospect' && Number.isFinite(n.fv) && !taken[n.id] && !dealt.has(n.id))
+          .forEach(n => { seen[n.id] = 1; cands.push({ node: n }); });
+        (typeof _tmProspectRows === 'function' ? _tmProspectRows(TM.teams[0]) : [])
+          .forEach(p => { if (!seen[p.id] && !taken[p.id] && !dealt.has(p.id)) cands.push({ node: p }); });
+      }
+      cands = _tmSortList(cands.filter(c => _passesFilter(c.node, _TM_AWAY_FILTER)), c => c.node);
+      const chips = _chipRowFor(_TM_AWAY_FILTER) + _sortRowFor();
+      const head = _ddHead((_TM_SORT.key === 'fit' ? 'Trade candidates' : 'Your roster') + ' &middot; ' + esc(_tmTok(TM.teams[0])));
       if (!cands.length) {
         awayRes.innerHTML = _ddWrap('rgba(251,146,60,0.45)', head + chips + '<div style="padding:6px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim)">No candidates in this position.</div>');
       } else {
@@ -43861,8 +44120,8 @@ function renderTradeMachinePanel(seedTeam) {
         if (!_seen[p.id] && !taken[p.id] && String(p.id).toLowerCase().indexOf(q) !== -1) { _seen[p.id] = 1; matches.push(p); }
       });
       matches = matches.filter(n => _passesFilter(n, _TM_AWAY_FILTER));
-      matches = matches.sort((x, y) => (y.fv || 0) - (x.fv || 0)).slice(0, 40);
-      const chips = _chipRowFor(_TM_AWAY_FILTER);
+      matches = _tmSortList(matches.sort((x, y) => (y.fv || 0) - (x.fv || 0))).slice(0, 40);
+      const chips = _chipRowFor(_TM_AWAY_FILTER) + _sortRowFor();
       awayRes.innerHTML = matches.length
         ? _ddWrap('rgba(251,146,60,0.45)', chips + matches.map(n => awayRow(n, null)).join(''))
         : _ddWrap('rgba(251,146,60,0.45)', chips + '<div style="padding:6px 9px;font:400 10.5px var(--sans);color:var(--holo-text-dim)">No ' + esc(_tmTok(primary)) + ' player matches this filter.</div>');
