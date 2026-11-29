@@ -31211,7 +31211,31 @@ function _teamDiamondRequery(teamName) {
     const ly = (typeof AI_QUERY_STATE !== 'undefined') ? AI_QUERY_STATE.layout : null;
     const fa = ly && ly.diamondFAPool;
     if (fa && fa.count) {
-      if (fa.mode === 'current') q += ' top ' + fa.count + ' current ' + (fa.filter || 'players');
+      const special = (fa.pickNames && fa.pickNames.length)
+        || ['custom', 'bargains', 'sleepers', 'restricted', 'farm'].indexOf(fa.mode) !== -1;
+      if (special) {
+        // These pools can't be spelled as query text — rebuilding them as
+        // "top N free agents" turned a SELECTED (filtered) pool into every
+        // free agent the moment you dragged one player out of it. Hand the
+        // pool object straight to the next parse instead (the same one-shot
+        // channel showAsDiamondPool uses), minus anyone now on this roster.
+        const onTeam = new Set();
+        const W = window._WHATIF && window._WHATIF[teamName];
+        if (W) Object.values(W).forEach(n => n && onTeam.add(n));
+        ['_WHATIF_BENCH', '_WHATIF_ROTATION', '_WHATIF_BULLPEN'].forEach(k => {
+          const arr = window[k] && window[k][teamName];
+          if (Array.isArray(arr)) arr.forEach(n => onTeam.add(n));
+        });
+        // Filter from the ORIGINAL pick list every time, so undoing a signing
+        // (⌘Z) puts the player back in the pool.
+        const next = Object.assign({}, fa);
+        if (next.pickNames) {
+          next.allPickNames = (fa.allPickNames || fa.pickNames).slice();
+          next.pickNames = next.allPickNames.filter(n => !onTeam.has(n));
+        }
+        window._pendingDiamondPool = next;
+      }
+      else if (fa.mode === 'current') q += ' top ' + fa.count + ' current ' + (fa.filter || 'players');
       else q += ' top ' + fa.count + ' free agents' + (fa.filter ? ' ' + fa.filter : '');
     }
   } catch (_e) {}
@@ -36933,7 +36957,10 @@ function _applyAIQueryCore({ predicates, keywords, layout }, query, opts) {
     // CONTRACTS[name].fa_year describes when they hit FA; ≤2027 = available
     // after this season or next. Filter to position if user specified.
     let _faIds = [];
-    if (layout.diamondFAPool && layout.diamondFAPool.pickNames && layout.diamondFAPool.pickNames.length) {
+    // (An emptied SELECTED pool — every pick signed — stays empty rather than
+    // falling through to the generic free-agent pool below.)
+    if (layout.diamondFAPool && Array.isArray(layout.diamondFAPool.pickNames)
+        && (layout.diamondFAPool.pickNames.length || layout.diamondFAPool.allPickNames)) {
       // CUSTOM PICKS — user-selected names from the FA board, in their order.
       // No mode/filter applied; we use exactly the names provided.
       const fa = layout.diamondFAPool;
