@@ -11319,7 +11319,7 @@ function renderHoloMatchups() {
 const RP_ALL = parseCSV(RP_CSV_TEXT).map(r => {
   // coerce numeric fields
   const nums = ['Age','G','SV','HLD','IP/G','TBF','ERA','xERA','WHIP','K%','BB%','K/9','BB/9','HR/9','K/BB','FIP','WAR','FB mph','FB mph 2024','Velo trend','Stuff+','Arsenal trend','Career ERA',
-    'BABIP','xBABIP','xBA','xwOBA','HH%','Whiff%','Barrel%','2026 G','2026 SV','2026 HLD','2026 ERA'];
+    'BABIP','xBABIP','xBA','xwOBA','HH%','Whiff%','Barrel%','2026 G','2026 SV','2026 HLD','2026 ERA','2026 IP'];
   nums.forEach(k => { r[k] = r[k] === '' || r[k] == null ? NaN : parseFloat(r[k]); });
   return r;
 });
@@ -11913,12 +11913,14 @@ const RP_WAR_TIERS = rpWarTierMeans();
 function rpProj5Yr(r, career) {
   const base = rpProjectNextYear(r, career);
   if (!base) return null;
-  // 5-year WAR projection: apply age decay per year forward
-  let total = 0;
+  // 5-year WAR projection: compound a year-over-year decline from next
+  // season's projection. (This used to raise EACH year's age rate to the
+  // power i — 0.60^4 once a closer hit 34 — so a 31-year-old projected at
+  // 13% of his value by year five: Josh Hader, 1.35 proj WAR, read FV 1.6.)
+  let total = 0, yrWar = base.war;
   for (let i = 0; i < 5; i++) {
     const ageY = r.Age + 1 + i;
-    const decayMult = ageY >= 34 ? 0.60 : ageY >= 32 ? 0.80 : ageY >= 30 ? 0.90 : ageY >= 28 ? 0.96 : 1.0;
-    const yrWar = base.war * Math.pow(decayMult, i);
+    if (i > 0) yrWar *= ageY >= 36 ? 0.75 : ageY >= 34 ? 0.85 : ageY >= 32 ? 0.90 : ageY >= 30 ? 0.93 : ageY >= 28 ? 0.96 : 1.0;
     total += yrWar;
   }
   return Math.max(-1, total);
@@ -19058,6 +19060,19 @@ function _mlbSampleBlend(seasons, milbWar, age) {
   const w = pa / (pa + (Number.isFinite(age) && age <= 21 ? 400 : 300));
   return { war: (1 - w) * milbWar + w * rate600, applied: true, pa, rate600, w };
 }
+// Independent anchor for the thin-sample path: when FanGraphs' ZiPS has a
+// real projection (≥200 PA) for the player, it gets 40% of the baseline.
+// ZiPS already folds MiLB + MLB together with proper translations and isn't
+// fooled by a 60-PA heater — Lucas Spence (.826 OPS in 63 MLB PA but a 35%
+// K rate, .305 xwOBA) read as an average regular (FV 10.9) while ZiPS has
+// him at −0.9 WAR over 501 PA. Players without a ZiPS line are unaffected.
+function _zipsAnchor(name, kind, war) {
+  const fgAll = kind === 'OF' ? (typeof OF_FG !== 'undefined' ? OF_FG : null) : (typeof IF_FG !== 'undefined' ? IF_FG : null);
+  const z = fgAll && fgAll[name] && fgAll[name].zips;
+  if (!z || !(z.PA >= 200) || !Number.isFinite(z.WAR) || !Number.isFinite(war)) return { war, applied: false };
+  const z600 = Math.max(-1.5, Math.min(4, z.WAR / z.PA * 600));
+  return { war: 0.6 * war + 0.4 * z600, applied: true, z600 };
+}
 function _hitterValueFromBaseline(name, row, baselineWar, kind, signals) {
   // Shared projection back-end used by both the standard (MLB seasons)
   // path and the prospect-without-MLB-data path. Applies position
@@ -19172,8 +19187,9 @@ function computeOFValue(name) {
       // over-boosted young prospects' FV — Sam-Antonacci-type inflation.)
       const dampen = _age <= 22 ? 0.77 : _age <= 24 ? 0.79 : 0.81;
       const mb = _mlbSampleBlend(seasons, proj.baselineWar * dampen, _age);
-      return _hitterValueFromBaseline(name, row, mb.war, 'OF',
-        mb.applied ? Object.assign({}, proj.signals, { mlbBlend: mb }) : proj.signals);
+      const za = _zipsAnchor(name, 'OF', mb.war);
+      return _hitterValueFromBaseline(name, row, za.war, 'OF',
+        (mb.applied || za.applied) ? Object.assign({}, proj.signals, mb.applied ? { mlbBlend: mb } : {}, za.applied ? { zips: za } : {}) : proj.signals);
     }
     if (!seasons.length) return null;
   }
@@ -22492,8 +22508,9 @@ function computeIFValue(name) {
     if (proj && Number.isFinite(proj.baselineWar)) {
       const dampen = _age <= 22 ? 0.77 : _age <= 24 ? 0.79 : 0.81;
       const mb = _mlbSampleBlend(seasons, proj.baselineWar * dampen, _age);
-      return _hitterValueFromBaseline(name, row, mb.war, 'IF',
-        mb.applied ? Object.assign({}, proj.signals, { mlbBlend: mb }) : proj.signals);
+      const za = _zipsAnchor(name, 'IF', mb.war);
+      return _hitterValueFromBaseline(name, row, za.war, 'IF',
+        (mb.applied || za.applied) ? Object.assign({}, proj.signals, mb.applied ? { mlbBlend: mb } : {}, za.applied ? { zips: za } : {}) : proj.signals);
     }
     if (!seasons.length) return null;
   }
@@ -54588,6 +54605,18 @@ async function refreshLiveStats(silent = false) {
           } else {
             r.Surplus = NaN;
           }
+        });
+      }
+      // Relievers — rpFV against the live 2026 line. This loop was missing,
+      // so every reliever kept his file-load FV (Hader 1.6 while the same
+      // formula on today's data gave 3.6).
+      if (typeof RP_ALL !== 'undefined' && typeof rpFV === 'function') {
+        RP_ALL.forEach(r => {
+          if (r._projOnly) return;   // overseas signees keep their projection FV
+          const career = (typeof RP_CAREER !== 'undefined' && RP_CAREER.career && RP_CAREER.career[r.Name]) || [];
+          const fv = rpFV(r, career);
+          r.FV = fv != null ? Math.round(fv * 10) / 10 : NaN;
+          if (typeof fvToGrade === 'function' && Number.isFinite(r.FV)) r.FV_Grade = fvToGrade(r.FV);
         });
       }
       // ── Sync the constellation-graph nodes' fv field too. AI queries that
