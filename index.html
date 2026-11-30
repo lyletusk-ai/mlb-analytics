@@ -2249,9 +2249,9 @@
   </div>
 
   <div class="panel" id="proj2026-panel" style="display:none">
-    <h2>Projected full 2026 season — <span id="proj2026-name" style="color:#d4a574"></span></h2>
+    <h2><span id="proj2026-title">Projected full 2026 season</span> — <span id="proj2026-name" style="color:#d4a574"></span></h2>
     <div class="legend" style="margin-top:-4px;margin-bottom:16px">
-      What the pitcher's <strong>completed 2026</strong> is projected to look like. Under the hood the ERA projection blends our full rule-based engine (Marcel + xFIP/xERA/SIERA + BABIP regression + Statcast iz_whiff/chase + velocity trend + age curve + park + OAA + injury) with a <strong>gradient-boosted ML model</strong> (trained on 1.4M Statcast pitches; validated R² 16.0% on 2025 — modest in absolute terms, but next-season ERA is famously noise-dominated, so that beats the rule-based engine alone by ~6 points and is in line with how hard published systems find this target) and the public ZiPS + Steamer projections. Current partial 2026 stats shown below each tile for comparison.
+      What the pitcher's <strong id="proj2026-what">completed 2026</strong> is projected to look like. Under the hood the ERA projection blends our full rule-based engine (Marcel + xFIP/xERA/SIERA + BABIP regression + Statcast iz_whiff/chase + velocity trend + age curve + park + OAA + injury) with a <strong>gradient-boosted ML model</strong> (trained on 1.4M Statcast pitches; validated R² 16.0% on 2025 — modest in absolute terms, but next-season ERA is famously noise-dominated, so that beats the rule-based engine alone by ~6 points and is in line with how hard published systems find this target) and the public ZiPS + Steamer projections. Current partial 2026 stats shown below each tile for comparison.
     </div>
     <div id="proj2026-display"></div>
   </div>
@@ -3933,6 +3933,17 @@ const SEASON_BOUNDS_JS = {
   2025: { start: '2025-03-27', end: '2025-09-28' },
   2026: { start: '2026-03-26', end: '2026-09-27' },
 };
+// ── Season state ──────────────────────────────────────────────────────────
+// Once CURRENT_YEAR's regular season is over there is nothing left of it to
+// project: its numbers are FINAL, and every "full-season / rest-of-season"
+// surface (player-card projection tiles, Projection tab, timelines, reliever
+// full-year block, standings, deadline language) switches to NEXT season.
+// PROJ_YEAR is the season the projection surfaces target.
+const SEASON_COMPLETE = (function () {
+  try { const b = SEASON_BOUNDS_JS[CURRENT_YEAR]; return !!b && Date.now() > Date.parse(b.end + 'T23:59:59'); }
+  catch (_e) { return false; }
+})();
+const PROJ_YEAR = SEASON_COMPLETE ? CURRENT_YEAR + 1 : CURRENT_YEAR;
 function _seasonElapsedFraction(year) {
   const b = SEASON_BOUNDS_JS[year || CURRENT_YEAR];
   if (!b) return 1.0;
@@ -3961,6 +3972,8 @@ function _expectedFullSeasonPa(cyPa) {
 // The blend both the Overview tile and the career timeline share.
 // kind = 'rate' | 'counting'. Cache-friendly, no state.
 function _hitterFullSeasonProj(actual, baseline, kind, cyPa) {
+  // Season over: the "full-season" line IS the final line.
+  if (SEASON_COMPLETE && Number.isFinite(actual) && Number.isFinite(cyPa) && cyPa > 0) return actual;
   if (!Number.isFinite(baseline)) return null;
   if (!Number.isFinite(actual) || !Number.isFinite(cyPa) || cyPa <= 0) return baseline;
   const expected = _expectedFullSeasonPa(cyPa);
@@ -5399,6 +5412,11 @@ function render2026Projection() {
   if (!selectedName || !YBY[selectedName]) { panel.style.display = 'none'; return; }
   panel.style.display = 'block';
   document.getElementById('proj2026-name').textContent = selectedName;
+  // Season over → this tab projects NEXT season; the final CURRENT_YEAR line
+  // shows under each tile as "actual" (no rest-of-season blend).
+  const _t = document.getElementById('proj2026-title'), _w = document.getElementById('proj2026-what');
+  if (_t) _t.textContent = SEASON_COMPLETE ? `Projected ${PROJ_YEAR} season` : 'Projected full 2026 season';
+  if (_w) _w.textContent = SEASON_COMPLETE ? `${PROJ_YEAR} season` : 'completed 2026';
 
   const seasons = YBY[selectedName];
   const season2026 = seasons.find(s => s.year === 2026);
@@ -5440,6 +5458,7 @@ function render2026Projection() {
   const restIp = Math.max(0, FULL_SEASON_IP - cyIp);
   function _fullSeasonProj(actual, baseline, kind) {
     if (!Number.isFinite(baseline)) return null;
+    if (SEASON_COMPLETE) return baseline;          // next-season projection, no blend
     if (!Number.isFinite(actual) || cyIp <= 0) return baseline;
     if (kind === 'counting') {
       // Current pace forward + safety pull toward baseline
@@ -5453,7 +5472,7 @@ function render2026Projection() {
   }
 
   const tiles = targetStats.map(s => {
-    const baseline = projectStatForPitcher(selectedName, s.key, 2026);
+    const baseline = projectStatForPitcher(selectedName, s.key, PROJ_YEAR);
     if (baseline == null) return null;
     const current = season2026 ? season2026[s.key] : null;
     const fullProj = _fullSeasonProj(current, baseline, s.kind);
@@ -5464,17 +5483,17 @@ function render2026Projection() {
       const diff = current - displayVal;
       const betterNow = s.better === 'higher' ? diff > 0 : diff < 0;
       const color = Math.abs(diff) < 0.01 ? 'var(--text-muted)' : (betterNow ? 'var(--good)' : 'var(--bad)');
-      currentHtml = `<div class="pct" style="color:${color}">2026 so far: ${s.fmt(current)}</div>`;
+      currentHtml = `<div class="pct" style="color:${color}">${SEASON_COMPLETE ? CURRENT_YEAR + ' actual' : '2026 so far'}: ${s.fmt(current)}</div>`;
     } else {
-      currentHtml = `<div class="pct" style="color:var(--text-dim)">no 2026 data yet</div>`;
+      currentHtml = `<div class="pct" style="color:var(--text-dim)">${SEASON_COMPLETE ? 'no ' + CURRENT_YEAR + ' MLB stats' : 'no 2026 data yet'}</div>`;
     }
 
     // Compare pitcher's projection (also blended)
     let compareHtml = '';
     if (hasCompare) {
-      const cBaseline = projectStatForPitcher(compareName, s.key, 2026);
+      const cBaseline = projectStatForPitcher(compareName, s.key, PROJ_YEAR);
       const cSeas = YBY[compareName]?.find(x => x.year === 2026);
-      const cCur = cSeas ? cSeas[s.key] : null;
+      const cCur = SEASON_COMPLETE ? null : (cSeas ? cSeas[s.key] : null);
       const cCyIp = cSeas && Number.isFinite(cSeas.ip) ? cSeas.ip : 0;
       const cRest = Math.max(0, FULL_SEASON_IP - cCyIp);
       const cProj = (!Number.isFinite(cCur) || cCyIp <= 0)
@@ -5903,7 +5922,8 @@ function renderCareerTimeline() {
   const lastYear = Math.max(...xs);
   // If pitcher has in-progress CURRENT_YEAR data, include that year as the
   // first projection point (projected full-season) alongside the actual partial.
-  const has2026Partial = xs.includes(CURRENT_YEAR);
+  // (Season over → CURRENT_YEAR is a finished season, not a partial one.)
+  const has2026Partial = !SEASON_COMPLETE && xs.includes(CURRENT_YEAR);
   const futureYears = Array.from({length: nProjYears}, (_, i) => lastYear + 1 + i);
   const projYears = doProject ? (has2026Partial ? [CURRENT_YEAR, ...futureYears] : futureYears) : [];
   const traces = [];
@@ -5920,7 +5940,7 @@ function renderCareerTimeline() {
     // Only check injury on CONCLUDED seasons — exclude the in-progress
     // current year because its low IP is just "early in the season," not
     // an injury signal. Also require IP >= 30 to skip cup-of-coffee stints.
-    const completed = seasons.filter(s => s.ip >= 30 && s.year !== CURRENT_YEAR);
+    const completed = seasons.filter(s => s.ip >= 30 && (SEASON_COMPLETE || s.year !== CURRENT_YEAR));
     if (completed.length < 2) return { tag: 'unknown', ipMult: 1.0, eraAdd: 0, sevRank: 0 };
     const recent = completed[completed.length - 1];
     const priorWindow = completed.slice(-4, -1);
@@ -10546,7 +10566,7 @@ function renderContribution() {
   }
   // ── Injury risk + post-injury fade (mirrors trajectory's injuryRisk()) ──
   function _injuryRisk() {
-    const completed = seasons.filter(s => s.ip >= 30 && s.year !== CURRENT_YEAR);
+    const completed = seasons.filter(s => s.ip >= 30 && (SEASON_COMPLETE || s.year !== CURRENT_YEAR));
     if (completed.length < 2) return { tag: 'unknown', eraAdd: 0 };
     const recent = completed[completed.length - 1];
     const priorWindow = completed.slice(-4, -1);
@@ -10761,6 +10781,9 @@ setTimeout(() => {
 // matchup view reads currentMatchups() so it transparently upgrades.
 let _LIVE_MATCHUPS = null;
 function currentMatchups() {
+  // Offseason: no live schedule, and the baked snapshot is a stale in-season
+  // day (May 3) — show nothing rather than months-old probables as "LATEST".
+  if (!_LIVE_MATCHUPS && SEASON_COMPLETE) return null;
   return _LIVE_MATCHUPS
       || ((typeof TODAYS_MATCHUPS !== 'undefined') ? TODAYS_MATCHUPS : null);
 }
@@ -11616,12 +11639,12 @@ function rpBuildDetail(name, accentColor) {
       <div class="stat-tile"><div class="lbl">Contact quality</div><div class="val">${fmtN(r['HH%'],1)}% HH</div><div class="pct" style="color:var(--text-muted)">Barrel ${fmtN(r['Barrel%'],1)}% · xwOBA ${fmtN(r.xwOBA,3)}</div></div>
       <div class="stat-tile"><div class="lbl">Park · Defense</div><div class="val" style="font-size:14px">${typeof PARK_FACTOR !== 'undefined' && PARK_FACTOR[r.Team] ? PARK_FACTOR[r.Team].toFixed(2) : '—'} · ${typeof TEAM_OAA !== 'undefined' && TEAM_OAA[r.Team] != null ? (TEAM_OAA[r.Team] >= 0 ? '+' : '') + TEAM_OAA[r.Team] + ' OAA' : '—'}</div><div class="pct" style="color:var(--text-muted)">PF · team defensive OAA</div></div>
       <div class="stat-tile"><div class="lbl">Career ERA</div><div class="val">${fmtN(r['Career ERA'],2)}</div><div class="pct" style="color:var(--text-muted)">IP-weighted</div></div>
-      <div class="stat-tile"><div class="lbl">2026 sample</div><div class="val">${r['2026 IP'] || '—'} ip</div><div class="pct" style="color:var(--text-muted)">${fmtI(r['2026 G'])}g · ${fmtI(r['2026 SV'])} sv · ${fmtI(r['2026 HLD'])} hld</div></div>
+      <div class="stat-tile"><div class="lbl">${SEASON_COMPLETE ? '2026 final' : '2026 sample'}</div><div class="val">${r['2026 IP'] || '—'} ip</div><div class="pct" style="color:var(--text-muted)">${fmtI(r['2026 G'])}g · ${fmtI(r['2026 SV'])} sv · ${fmtI(r['2026 HLD'])} hld</div></div>
     </div>`;
 
   // 2026 full-year projection tile (rest-of-season)
   let curYearBlock = '';
-  const cur = rpProjectCurrentYear(r, career);
+  const cur = SEASON_COMPLETE ? null : rpProjectCurrentYear(r, career);   // no "rest of season" once it's over
   if (cur && cur.remaining > 0) {
     curYearBlock = `<div style="margin-bottom:22px">
       <div style="font-family:var(--mono);font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:var(--text-dim);margin-bottom:8px">2026 full-year projection</div>
@@ -17517,7 +17540,9 @@ function renderOFProjection() {
 
   // Multi-year projections — 2026, 2027, 2028. ML model targets 2026 only;
   // 2027/28 fall back to Marcel-only with the age curve compounding each year.
-  const PROJ_YEARS = [2026, 2027, 2028];
+  // Season over → project the NEXT three seasons; the final CURRENT_YEAR line
+  // shows as "actual" under each tile instead of being blended into year 1.
+  const PROJ_YEARS = SEASON_COMPLETE ? [PROJ_YEAR, PROJ_YEAR + 1, PROJ_YEAR + 2] : [2026, 2027, 2028];
   const cmpRow = compareOFName ? (typeof findHitter === "function" ? findHitter(compareOFName) : ALL_OF.find(r => r.Name === compareOFName)) : null;
   const tiles = targets.map(s => {
     let projs;
@@ -17531,15 +17556,15 @@ function renderOFProjection() {
     const current = currentMap[s.key];
     // Replace year-1 projection with the full-season blend (2027/28 stay as
     // pure Marcel projections since there's no in-season data for them).
-    projs[0] = _fullSeasonProjHitter(current, projs[0], s.kind);
+    if (!SEASON_COMPLETE) projs[0] = _fullSeasonProjHitter(current, projs[0], s.kind);
     let currentHtml = '';
     if (Number.isFinite(current)) {
       const diff = current - projs[0];
       const betterNow = s.better === 'higher' ? diff > 0 : diff < 0;
       const color = Math.abs(diff) < 0.001 ? 'var(--text-muted)' : (betterNow ? 'var(--good)' : 'var(--bad)');
-      currentHtml = `<div class="pct" style="color:${color}">2026 so far: ${s.fmt(current)}</div>`;
+      currentHtml = `<div class="pct" style="color:${color}">${SEASON_COMPLETE ? CURRENT_YEAR + ' actual' : '2026 so far'}: ${s.fmt(current)}</div>`;
     } else {
-      currentHtml = `<div class="pct" style="color:var(--text-dim)">no 2026 data yet</div>`;
+      currentHtml = `<div class="pct" style="color:var(--text-dim)">${SEASON_COMPLETE ? 'no ' + CURRENT_YEAR + ' MLB stats' : 'no 2026 data yet'}</div>`;
     }
     const yearRow = projs.map((p, i) => {
       const lbl = PROJ_YEARS[i];
@@ -17555,8 +17580,8 @@ function renderOFProjection() {
     let cmpHtml = '';
     if (compareOFName) {
       let cmpBase = s.derived === 'ops'
-        ? _projFromOps(projectOFStat(compareOFName, 'ops', 2026), s.key)
-        : projectOFStat(compareOFName, s.key, 2026);
+        ? _projFromOps(projectOFStat(compareOFName, 'ops', PROJ_YEARS[0]), s.key)
+        : projectOFStat(compareOFName, s.key, PROJ_YEARS[0]);
       const cmpSeas = ((typeof OF_YBY !== 'undefined' && OF_YBY[compareOFName]) || []).find(x => x.year === 2026) || {};
       const cmpCyPa = Number.isFinite(cmpSeas.pa) ? cmpSeas.pa : 0;
       let cmpCurrent = null;
@@ -17569,7 +17594,7 @@ function renderOFProjection() {
       }
       // Use the comparison player's OWN expected full-season PA via the
       // shared season-progress helper — same math the primary tile uses.
-      const cmpProj = _hitterFullSeasonProj(cmpCurrent, cmpBase, s.kind, cmpCyPa);
+      const cmpProj = SEASON_COMPLETE ? cmpBase : _hitterFullSeasonProj(cmpCurrent, cmpBase, s.kind, cmpCyPa);
       if (Number.isFinite(cmpProj)) {
         const diff = projs[0] - cmpProj;
         const better = s.better === 'higher' ? diff > 0 : diff < 0;
@@ -17607,7 +17632,7 @@ function renderOFProjection() {
   // Career timeline chart (Plotly)
   const timelineId = 'of-timeline-chart';
   panel.innerHTML = `
-    <h2>2026 → 2028 projection — <span style="color:var(--accent)">${selectedOFName}</span></h2>
+    <h2>${PROJ_YEARS[0]} → ${PROJ_YEARS[2]} projection — <span style="color:var(--accent)">${selectedOFName}</span></h2>
     <div class="legend" style="margin-bottom:10px">
       <strong>Ensemble projection</strong> blends two engines per stat:
       (1) <strong>Marcel rule-based</strong> — weighted last-3-season rates (3/4/5 weights),
@@ -17781,7 +17806,9 @@ function renderOFProjection() {
     const lastYear = xs.length ? xs[xs.length - 1] : 2025;
     // Pivot point: append the most recent actual value so the dashed
     // projection line connects visually. Use 2026 / 2027 / 2028 projections.
-    const FUTURE = [2026, 2027, 2028];
+    // Season over → the dashed line runs from the final CURRENT_YEAR point
+    // into the next three seasons (no phantom "rest of 2026" point).
+    const FUTURE = SEASON_COMPLETE ? [PROJ_YEAR, PROJ_YEAR + 1, PROJ_YEAR + 2] : [2026, 2027, 2028];
     // Expanded stat set on the career timeline. Slash rates on the left
     // y-axis, counts on the right. Defaults show only OPS — every other
     // stat starts in legendonly mode and can be layered on with a click.
@@ -17942,7 +17969,7 @@ function renderOFProjection() {
         const _timelineKind = { ops:'rate', avg:'rate', obp:'rate', slg:'rate', iso:'rate',
                                 bb_pct:'rate', k_pct:'rate',
                                 hr:'counting', sb:'counting', rbi:'counting', r:'counting' }[s.key];
-        if (_timelineKind && Number.isFinite(py[1])) {
+        if (!SEASON_COMPLETE && _timelineKind && Number.isFinite(py[1])) {
           const _cur = (s.key === 'iso')
             ? (Number.isFinite(row['2026 SLG']) && Number.isFinite(row['2026 AVG'])
                ? row['2026 SLG'] - row['2026 AVG'] : null)
@@ -17993,7 +18020,7 @@ function renderOFProjection() {
     });
     // Vertical reference line marking the start of projections
     const xMin = Math.min(...xs);
-    const xMax = Math.max(2028, ...xs);
+    const xMax = Math.max(FUTURE[FUTURE.length - 1], ...xs);   // axis reaches the last projected season
     Plotly.react(timelineId, traces, {
       paper_bgcolor: '#171b24', plot_bgcolor: '#171b24',
       margin: { t: 20, l: 50, r: 90, b: 40 },
@@ -18008,7 +18035,10 @@ function renderOFProjection() {
         tickfont: { color: '#fb923c', size: 10 },
         overlaying: 'y', side: 'right', position: 1,
         anchor: 'free', autoshift: true,
-        gridcolor: 'rgba(0,0,0,0)', showline: true, linecolor: 'rgba(251,146,60,0.4)',
+        // No axis line: the bat-speed trace starts hidden (legendonly), and a
+        // free/autoshift axis with no visible data made Plotly emit an SVG
+        // path with undefined coords ("M610.5,undefinedv…" console error).
+        gridcolor: 'rgba(0,0,0,0)', showline: false,
       },
       legend: { font: { color: '#aaa' }, orientation: 'h', y: -0.18 },
       hovermode: 'x unified',
@@ -20974,7 +21004,8 @@ function renderIFProjection() {
 
   // Multi-year projections — 2026, 2027, 2028. ML model targets 2026 only;
   // 2027/28 fall back to Marcel-only with the age curve compounding each year.
-  const PROJ_YEARS = [2026, 2027, 2028];
+  // Season over → next three seasons; final CURRENT_YEAR line shown as "actual".
+  const PROJ_YEARS = SEASON_COMPLETE ? [PROJ_YEAR, PROJ_YEAR + 1, PROJ_YEAR + 2] : [2026, 2027, 2028];
   const cmpRow = compareIFName ? (typeof findHitter === "function" ? findHitter(compareIFName) : ALL_IF.find(r => r.Name === compareIFName)) : null;
   const tiles = targets.map(s => {
     let projs;
@@ -20985,16 +21016,16 @@ function renderIFProjection() {
     }
     if (projs.every(p => p == null || !Number.isFinite(p))) return null;
     const current = currentMap[s.key];
-    // Blend actual + rest-of-year for the 2026 tile.
-    projs[0] = _fullSeasonProjHitter(current, projs[0], s.kind);
+    // Blend actual + rest-of-year for the 2026 tile (in-season only).
+    if (!SEASON_COMPLETE) projs[0] = _fullSeasonProjHitter(current, projs[0], s.kind);
     let currentHtml = '';
     if (Number.isFinite(current)) {
       const diff = current - projs[0];
       const betterNow = s.better === 'higher' ? diff > 0 : diff < 0;
       const color = Math.abs(diff) < 0.001 ? 'var(--text-muted)' : (betterNow ? 'var(--good)' : 'var(--bad)');
-      currentHtml = `<div class="pct" style="color:${color}">2026 so far: ${s.fmt(current)}</div>`;
+      currentHtml = `<div class="pct" style="color:${color}">${SEASON_COMPLETE ? CURRENT_YEAR + ' actual' : '2026 so far'}: ${s.fmt(current)}</div>`;
     } else {
-      currentHtml = `<div class="pct" style="color:var(--text-dim)">no 2026 data yet</div>`;
+      currentHtml = `<div class="pct" style="color:var(--text-dim)">${SEASON_COMPLETE ? 'no ' + CURRENT_YEAR + ' MLB stats' : 'no 2026 data yet'}</div>`;
     }
     const yearRow = projs.map((p, i) => {
       const lbl = PROJ_YEARS[i];
@@ -21010,8 +21041,8 @@ function renderIFProjection() {
     let cmpHtml = '';
     if (compareIFName) {
       let cmpBase = s.derived === 'ops'
-        ? _projFromOps(projectIFStat(compareIFName, 'ops', 2026), s.key)
-        : projectIFStat(compareIFName, s.key, 2026);
+        ? _projFromOps(projectIFStat(compareIFName, 'ops', PROJ_YEARS[0]), s.key)
+        : projectIFStat(compareIFName, s.key, PROJ_YEARS[0]);
       const cmpSeas = ((typeof IF_YBY !== 'undefined' && IF_YBY[compareIFName]) || []).find(x => x.year === 2026) || {};
       const cmpCyPa = Number.isFinite(cmpSeas.pa) ? cmpSeas.pa : 0;
       let cmpCurrent = null;
@@ -21023,7 +21054,7 @@ function renderIFProjection() {
                     : (s.key === 'rbi' ? cmpSeas.rbi : s.key === 'r' ? cmpSeas.r : null);
       }
       // Comparison player uses HIS own expected full-season PA via the shared helper.
-      const cmpProj = _hitterFullSeasonProj(cmpCurrent, cmpBase, s.kind, cmpCyPa);
+      const cmpProj = SEASON_COMPLETE ? cmpBase : _hitterFullSeasonProj(cmpCurrent, cmpBase, s.kind, cmpCyPa);
       if (Number.isFinite(cmpProj)) {
         const diff = projs[0] - cmpProj;
         const better = s.better === 'higher' ? diff > 0 : diff < 0;
@@ -21061,7 +21092,7 @@ function renderIFProjection() {
   // Career timeline chart (Plotly)
   const timelineId = 'if-timeline-chart';
   panel.innerHTML = `
-    <h2>2026 → 2028 projection — <span style="color:var(--accent)">${selectedIFName}</span></h2>
+    <h2>${PROJ_YEARS[0]} → ${PROJ_YEARS[2]} projection — <span style="color:var(--accent)">${selectedIFName}</span></h2>
     <div class="legend" style="margin-bottom:10px">
       <strong>Ensemble projection</strong> blends two engines per stat:
       (1) <strong>Marcel rule-based</strong> — weighted last-3-season rates (3/4/5 weights),
@@ -21231,7 +21262,9 @@ function renderIFProjection() {
     const lastYear = xs.length ? xs[xs.length - 1] : 2025;
     // Pivot point: append the most recent actual value so the dashed
     // projection line connects visually. Use 2026 / 2027 / 2028 projections.
-    const FUTURE = [2026, 2027, 2028];
+    // Season over → the dashed line runs from the final CURRENT_YEAR point
+    // into the next three seasons (no phantom "rest of 2026" point).
+    const FUTURE = SEASON_COMPLETE ? [PROJ_YEAR, PROJ_YEAR + 1, PROJ_YEAR + 2] : [2026, 2027, 2028];
     // Expanded stat set on the career timeline. Slash rates on the left
     // y-axis, counts on the right. Defaults show only OPS — every other
     // stat starts in legendonly mode and can be layered on with a click.
@@ -21378,7 +21411,7 @@ function renderIFProjection() {
         const _timelineKind = { ops:'rate', avg:'rate', obp:'rate', slg:'rate', iso:'rate',
                                 bb_pct:'rate', k_pct:'rate',
                                 hr:'counting', sb:'counting', rbi:'counting', r:'counting' }[s.key];
-        if (_timelineKind && Number.isFinite(py[1])) {
+        if (!SEASON_COMPLETE && _timelineKind && Number.isFinite(py[1])) {
           const _cur = (s.key === 'iso')
             ? (Number.isFinite(row['2026 SLG']) && Number.isFinite(row['2026 AVG'])
                ? row['2026 SLG'] - row['2026 AVG'] : null)
@@ -21429,7 +21462,7 @@ function renderIFProjection() {
     });
     // Vertical reference line marking the start of projections
     const xMin = Math.min(...xs);
-    const xMax = Math.max(2028, ...xs);
+    const xMax = Math.max(FUTURE[FUTURE.length - 1], ...xs);   // axis reaches the last projected season
     Plotly.react(timelineId, traces, {
       paper_bgcolor: '#171b24', plot_bgcolor: '#171b24',
       margin: { t: 20, l: 50, r: 90, b: 40 },
@@ -21444,7 +21477,10 @@ function renderIFProjection() {
         tickfont: { color: '#fb923c', size: 10 },
         overlaying: 'y', side: 'right', position: 1,
         anchor: 'free', autoshift: true,
-        gridcolor: 'rgba(0,0,0,0)', showline: true, linecolor: 'rgba(251,146,60,0.4)',
+        // No axis line: the bat-speed trace starts hidden (legendonly), and a
+        // free/autoshift axis with no visible data made Plotly emit an SVG
+        // path with undefined coords ("M610.5,undefinedv…" console error).
+        gridcolor: 'rgba(0,0,0,0)', showline: false,
       },
       legend: { font: { color: '#aaa' }, orientation: 'h', y: -0.18 },
       hovermode: 'x unified',
@@ -30934,14 +30970,14 @@ function computeTeamAggStats(team, applyWhatIf, full) {
         const fn = isOf ? (typeof projectOFStat === 'function' ? projectOFStat : null)
                         : (typeof projectIFStat === 'function' ? projectIFStat : null);
         if (!fn) return null;
-        const v = fn(r.Name, 'ops', 2026);
+        const v = fn(r.Name, 'ops', PROJ_YEAR);   // next season once CURRENT_YEAR is over
         return Number.isFinite(v) ? v : null;
       } catch (_e) { return null; }
     };
     const projP = (name, key) => {
       try {
         if (typeof projectStatForPitcher === 'function') {
-          const v = projectStatForPitcher(name, key, 2026);
+          const v = projectStatForPitcher(name, key, PROJ_YEAR);
           return Number.isFinite(v) ? v : null;
         }
       } catch (_e) {}
@@ -39439,6 +39475,18 @@ function projectAllStandings() {
     // have zero variance; only the rest-of-season is projected.
     const rec = TEAM_CURRENT_RECORDS && TEAM_CURRENT_RECORDS[x.team];
     let projWins = talentWins, currentWins = null, currentLosses = null, gp = 0;
+    if (SEASON_COMPLETE) {
+      // Offseason: project NEXT season from current rosters (offseason moves
+      // included) — no banked games, full variance. The finished season's
+      // record rides along for display only.
+      return {
+        team: x.team, RS: Math.round(x.RS), RA: Math.round(x.RA),
+        projWins: talentWins, talentWins: talentWins,
+        currentWins: null, currentLosses: null, gp: 0,
+        finalWins: rec && rec.gp > 0 ? rec.wins : null, finalLosses: rec && rec.gp > 0 ? rec.losses : null,
+        division: x.division,
+      };
+    }
     if (rec && rec.gp > 0) {
       currentWins = rec.wins; currentLosses = rec.losses; gp = rec.gp;
       const rosGames = Math.max(0, 162 - gp);
@@ -39543,8 +39591,10 @@ function renderStandingsPanel(team, teamColor, forceShow) {
       const teamCol = TEAM_COLORS[t] || 'var(--holo-ink)';
       const curCell = (o.gp && o.gp > 0)
         ? `<span title="current actual record" style="flex:0 0 40px;text-align:right;font:500 9.5px var(--mono);color:var(--holo-text-dim)">${o.currentWins}–${o.currentLosses}</span>`
+        : (o.finalWins != null)
+        ? `<span title="${CURRENT_YEAR} final record" style="flex:0 0 40px;text-align:right;font:500 9.5px var(--mono);color:var(--holo-text-dim)">${o.finalWins}–${o.finalLosses}</span>`
         : `<span style="flex:0 0 40px"></span>`;
-      const arrow = (o.gp && o.gp > 0)
+      const arrow = ((o.gp && o.gp > 0) || o.finalWins != null)
         ? `<span style="flex:0 0 8px;text-align:center;font:500 9px var(--mono);color:var(--holo-text-dim)">›</span>`
         : `<span style="flex:0 0 8px"></span>`;
       return `<div data-team="${esc(t)}" class="hol-stand-row" style="display:flex;align-items:center;gap:5px;padding:3px 5px;border-radius:3px;cursor:pointer;${isOpen ? 'background:rgba(255,255,255,0.07);outline:1px solid ' + tc + '66;' : ''}"
@@ -39554,7 +39604,7 @@ function renderStandingsPanel(team, teamColor, forceShow) {
         <span style="flex:0 0 8px;height:8px;border-radius:2px;background:${teamCol}"></span>
         <span style="flex:1;font:500 11.5px var(--sans);color:var(--holo-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t)}</span>
         ${curCell}${arrow}
-        <span title="projected final record" style="flex:0 0 46px;text-align:right;font:600 10.5px var(--mono);color:var(--holo-ink)">${W}–${L}</span>
+        <span title="${SEASON_COMPLETE ? PROJ_YEAR + ' projected record' : 'projected final record'}" style="flex:0 0 46px;text-align:right;font:600 10.5px var(--mono);color:var(--holo-ink)">${W}–${L}</span>
         <span style="flex:0 0 44px;text-align:right;font:700 11px var(--mono);color:${pctColor(o.playoffPct)}">${(o.playoffPct * 100).toFixed(0)}%</span>
       </div>`;
     }).join('');
@@ -39568,6 +39618,8 @@ function renderStandingsPanel(team, teamColor, forceShow) {
     const o = odds[team], W = Math.round(o.projWins), L = 162 - W;
     const curLabel = (o.gp && o.gp > 0)
       ? '<span style="color:var(--holo-ink)">' + o.currentWins + '–' + o.currentLosses + '</span> (' + o.gp + ' GP)  →  '
+      : (o.finalWins != null)
+      ? CURRENT_YEAR + ': <span style="color:var(--holo-ink)">' + o.finalWins + '–' + o.finalLosses + '</span>  →  ' + PROJ_YEAR + ': '
       : '';
     headlineHtml = `<div style="background:rgba(255,255,255,0.04);border:1px solid ${tc}44;border-radius:5px;padding:8px 12px;margin:7px 0 11px;display:flex;gap:14px;align-items:center">
       <div style="flex:1">
@@ -39605,8 +39657,10 @@ function renderStandingsPanel(team, teamColor, forceShow) {
     + 'box-shadow:0 14px 48px rgba(0,0,0,0.74);';
   panel.innerHTML =
     '<div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:3px">'
-    + '<div style="flex:1"><div style="font:700 14.5px var(--sans);color:' + tc + '">Standings &amp; Playoff Odds</div>'
-    + '<div style="font:500 10.5px var(--mono);color:var(--holo-text-dim);margin-top:1px">2026 · Pythagorean projection · 4000-iter Monte Carlo</div></div>'
+    + '<div style="flex:1"><div style="font:700 14.5px var(--sans);color:' + tc + '">' + (SEASON_COMPLETE ? PROJ_YEAR + ' Projected Standings &amp; Playoff Odds' : 'Standings &amp; Playoff Odds') + '</div>'
+    + '<div style="font:500 10.5px var(--mono);color:var(--holo-text-dim);margin-top:1px">' + (SEASON_COMPLETE
+        ? PROJ_YEAR + ' · current rosters incl. offseason moves · Pythagorean · 4000-iter Monte Carlo · left column = ' + CURRENT_YEAR + ' final'
+        : '2026 · Pythagorean projection · 4000-iter Monte Carlo') + '</div></div>'
     + '<div id="holo-stand-close" title="close" style="cursor:pointer;color:var(--holo-text-dim);font-size:17px;line-height:1;padding:0 2px">✕</div></div>'
     + '<div style="height:1px;background:' + tc + '44;margin:8px 0 0"></div>'
     + headlineHtml
@@ -39614,7 +39668,9 @@ function renderStandingsPanel(team, teamColor, forceShow) {
     +   colAL + colNL
     + '</div>'
     + '<div style="margin-top:12px;font:400 9.5px var(--mono);color:var(--holo-text-dim);line-height:1.55">'
-    + 'Projected final = current record + rest-of-season at projected talent pace (RS / RA via Pythagorean, with SoS + depth adjustments). Variance shrinks as games are banked: σ = 6.5 × √(remaining/162). Playoffs = division winner + top 3 non-winners per league. Click any team row to open their diamond.'
+    + (SEASON_COMPLETE
+        ? 'The ' + CURRENT_YEAR + ' season is complete. Projected ' + PROJ_YEAR + ' record = each roster\'s projected talent (RS / RA via Pythagorean, with SoS + depth adjustments) — signings, trades and What-If moves change it. σ = 6.5 wins over a full season. Playoffs = division winner + top 3 non-winners per league. Click any team row to open their diamond.'
+        : 'Projected final = current record + rest-of-season at projected talent pace (RS / RA via Pythagorean, with SoS + depth adjustments). Variance shrinks as games are banked: σ = 6.5 × √(remaining/162). Playoffs = division winner + top 3 non-winners per league. Click any team row to open their diamond.')
     + '</div>';
   host.appendChild(panel);
   panel.querySelector('#holo-stand-close').addEventListener('click', () => {
@@ -40947,7 +41003,7 @@ function teamBuySellHoldReport() {
       bucket = 'BUYER'; reason = 'Bubble team with aging core — push it now';
     }
     else if (playoff >= 0.40) {
-      bucket = 'HOLD'; reason = 'On the bubble — ' + (playoff * 100).toFixed(0) + '%, decide at the deadline';
+      bucket = 'HOLD'; reason = 'On the bubble — ' + (playoff * 100).toFixed(0) + '%, ' + (SEASON_COMPLETE ? 'pick a direction this winter' : 'decide at the deadline');
     }
     else if (wwAge >= 30) {
       bucket = 'SELLER'; reason = 'Fading core — ' + (playoff * 100).toFixed(0) + '%, sell at peak value';
@@ -40999,7 +41055,7 @@ function renderBuySellHoldPanel(forceShow) {
   panel.innerHTML =
     '<div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:3px">'
     + '<div style="flex:1"><div style="font:700 14.5px var(--sans);color:' + tc + '">Buy / Sell / Hold Report</div>'
-    + '<div style="font:500 10.5px var(--mono);color:var(--holo-text-dim);margin-top:1px">Deadline-style classification · playoff odds × roster age × CBT position</div></div>'
+    + '<div style="font:500 10.5px var(--mono);color:var(--holo-text-dim);margin-top:1px">' + (SEASON_COMPLETE ? 'Offseason direction · ' + PROJ_YEAR + ' playoff odds' : 'Deadline-style classification · playoff odds') + ' × roster age × CBT position</div></div>'
     + '<div id="holo-bsh-close" title="close" style="cursor:pointer;color:var(--holo-text-dim);font-size:17px;line-height:1;padding:0 2px">✕</div></div>'
     + '<div style="height:1px;background:' + tc + '44;margin:8px 0 9px"></div>'
     + '<div style="display:flex;gap:7px;padding:3px 6px;font:600 8px var(--mono);letter-spacing:0.08em;text-transform:uppercase;color:var(--holo-text-dim)">'
@@ -44296,11 +44352,15 @@ function _gmCore(team, n) {
 }
 // Players whose deal expires AFTER this season (fa_year === 2027) → the
 // extend / trade-now / let-walk decision, best (highest-FV) first.
+// Walk-year players: deals that end after the season being played/planned.
+// In-season that's CURRENT_YEAR (FA next winter); once it's over, those
+// players are already free agents, so the walk year is PROJ_YEAR.
+const _GM_WALK_YEAR = PROJ_YEAR;
 function _gmExpiring(team) {
   return _tmNodes().filter(x => {
     if (!x || x.team !== team || x.kind === 'prospect') return false;
     try { const c = (typeof contractOf === 'function') ? contractOf(x.id) : null;
-      return !!(c && (+c.fa_year) === 2027); } catch (_e) { return false; }
+      return !!(c && (+c.fa_year) === _GM_WALK_YEAR + 1); } catch (_e) { return false; }
   }).sort((a, b) => (b.fv || 0) - (a.fv || 0));
 }
 // Near-ready (ETA ≤ next season) prospects in the org who could fill one of the
@@ -44631,7 +44691,7 @@ function renderGmBoardPanel(team) {
   else if (post.posture === 'SELLER'){ stanceWord = 'SELL';      stanceCol = '#fb923c'; stanceTip = 'out of it — move vets/rentals for prospects & youth'; }
   else if (Number.isFinite(playoffPct) && playoffPct < 0.15) { stanceWord = 'LEAN SELL'; stanceCol = '#fb923c'; stanceTip = 'fringe playoff odds — lean toward selling'; }
   else if (Number.isFinite(playoffPct) && playoffPct > 0.45) { stanceWord = 'LEAN BUY';  stanceCol = '#7ea870'; stanceTip = 'in the mix — lean toward adding'; }
-  else { stanceWord = 'HOLD'; stanceCol = '#facc15'; stanceTip = 'on the fence — reassess closer to the deadline'; }
+  else { stanceWord = 'HOLD'; stanceCol = '#facc15'; stanceTip = SEASON_COMPLETE ? 'on the fence — pick a direction this winter' : 'on the fence — reassess closer to the deadline'; }
 
   // ── Trending down (fallers) — the other half of the live signal ──────────
   const fallerHtml = movers.fallers.length
@@ -44647,7 +44707,7 @@ function renderGmBoardPanel(team) {
         let aav = 0; try { const c = contractOf(n.id); aav = (c && +c.aav) || 0; } catch (_e) {}
         return `<span class="holo-clickname" data-name="${esc(n.id)}" style="display:inline-block;background:rgba(255,255,255,0.05);border:1px solid ${tc}44;border-radius:4px;padding:2px 7px;margin:0 4px 4px 0;font:500 10px var(--sans);color:var(--holo-ink)">${esc(n.id)} <span style="color:${fvCol(n.fv)};font:600 9px var(--mono)">${Number.isFinite(n.fv) ? n.fv.toFixed(0) : '—'}</span>${aav ? ` <span style="color:var(--holo-text-dim);font:500 8.5px var(--mono)">${_tmMoney(aav)}</span>` : ''}</span>`;
       }).join('')
-    : '<span style="font:400 10px var(--sans);color:var(--holo-text-dim)">No notable deals expiring after 2026.</span>';
+    : `<span style="font:400 10px var(--sans);color:var(--holo-text-dim)">No notable deals expiring after ${_GM_WALK_YEAR}.</span>`;
 
   // ── Near-ready farm help — promote from within before trading ────────────
   const farm = _gmFarmHelp(team, needs);
@@ -44709,7 +44769,7 @@ function renderGmBoardPanel(team) {
     ${sec('moves', 'Recommended moves', recHtml)}
     ${sec('needs', 'Needs &amp; realistic targets', needBlocks || '<div style="font:400 11px var(--sans);color:var(--holo-text-dim)">No glaring holes — this roster grades out solid across the board.</div>')}
     ${sec('surplus', 'Surplus to trade', surplusHtml)}
-    ${sec('expiring', 'Expiring after 2026', expiringHtml)}
+    ${sec('expiring', 'Expiring after ' + _GM_WALK_YEAR, expiringHtml)}
     ${sec('farm', 'Near-ready farm help', farmHtml)}
     ${sec('movers', 'Live movers', moversHtml)}
     <div style="font:400 9px var(--mono);color:var(--holo-text-dim);letter-spacing:0.02em;line-height:1.5;border-top:1px solid rgba(255,255,255,0.1);padding-top:8px;margin-top:10px">
@@ -50515,7 +50575,7 @@ const DETAIL_SECTIONS_SP = [
   { id: 'stuff',        label: 'Stuff profile',     panelIds: ['radar-panel'] },
   { id: 'arsenal',      label: 'Pitch arsenal',     panelIds: ['arsenal-panel'] },
   { id: 'timeline',     label: 'Career timeline',   panelIds: ['timeline-panel'] },
-  { id: 'projection',   label: 'Projection 2026',   panelIds: ['proj2026-panel'] },
+  { id: 'projection',   label: 'Projection ' + PROJ_YEAR, panelIds: ['proj2026-panel'] },
   { id: 'contribution', label: 'Projection breakdown', panelIds: ['contribution-panel'] },
   { id: 'future',       label: 'Future value',      panelIds: ['fv-panel'] },
   { id: 'luck',         label: 'Luck (ERA vs xERA)',panelIds: ['sp-luck-panel'] },
@@ -50592,9 +50652,11 @@ function renderOverviewBlock(name, sp, rp, row, of, if_) {
     const projFn = isIF ? (typeof projectIFStat === 'function' ? projectIFStat : null)
                         : (typeof projectOFStat === 'function' ? projectOFStat : null);
     // Overseas signee: his translated projection IS the full-season projection.
-    const proj2026Ops = row._intl ? row.OPS : projFn ? projFn(name, 'ops', 2026) : null;
-    const proj2026Hr  = row._intl ? row.HR  : projFn ? projFn(name, 'hr',  2026) : null;
-    const proj2026War = row._intl ? row._projWar : projFn ? projFn(name, 'war', 2026) : null;
+    // PROJ_YEAR = next season once CURRENT_YEAR is over (no phantom
+    // "rest of 2026" plate appearances).
+    const proj2026Ops = row._intl ? row.OPS : projFn ? projFn(name, 'ops', PROJ_YEAR) : null;
+    const proj2026Hr  = row._intl ? row.HR  : projFn ? projFn(name, 'hr',  PROJ_YEAR) : null;
+    const proj2026War = row._intl ? row._projWar : projFn ? projFn(name, 'war', PROJ_YEAR) : null;
     const slash = (a, b, c) => Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)
       ? `${fmt3(a)}/${fmt3(b)}/${fmt3(c)}` : '—';
     const contracts = isIF ? (typeof IF_CONTRACTS !== 'undefined' ? IF_CONTRACTS : null)
@@ -50639,8 +50701,8 @@ function renderOverviewBlock(name, sp, rp, row, of, if_) {
         <div class="stat-tile" style="background:linear-gradient(180deg, rgba(212,165,116,0.10), transparent);border:1px solid rgba(212,165,116,0.35)" title="wRC+ = weighted Runs Created plus. 100 = league-average hitter, adjusted for park + league. xwRC+ (approx) is the same scale but from xwOBA instead of wOBA — luck-stripped."><div class="lbl" style="color:#d4a574">wRC+ · xwRC+</div><div class="val" style="color:#d4a574;font-size:20px">${_wrcPlus != null ? _wrcPlus : '—'} · ${_xwrcPlus != null ? _xwrcPlus : '—'}</div><div class="pct">100 = league avg</div></div>
         <div class="stat-tile"><div class="lbl">${row._intl ? '2027 proj slash' : '2026 slash'}</div><div class="val" style="font-size:14px">${slash(_avg26 ?? row.AVG, _obp26 ?? row.OBP, _slg26 ?? row.SLG)}</div><div class="pct">${row._intl ? 'NPB → MLB' : _pa26 != null ? _pa26 + ' pa' : (_avg26 == null ? '2025 line' : '')}</div></div>
         <div class="stat-tile"><div class="lbl">${row._intl ? '2027 proj OPS / HR / SB' : '2026 OPS / HR / SB'}</div><div class="val" style="font-size:14px">${fmt3(_ops26 ?? row.OPS)} · ${_hr26 ?? row.HR ?? '—'} · ${_sb26 ?? row.SB ?? '—'}</div></div>
-        <div class="stat-tile"><div class="lbl">2026 OPS proj</div><div class="val">${fmt3(proj2026Ops)}</div><div class="pct">full season</div></div>
-        <div class="stat-tile"><div class="lbl">2026 HR / WAR proj</div><div class="val" style="font-size:14px">${Number.isFinite(proj2026Hr) ? Math.round(proj2026Hr) : '—'} · ${fmt(proj2026War, 1)}</div></div>
+        <div class="stat-tile"><div class="lbl">${PROJ_YEAR} OPS proj</div><div class="val">${fmt3(proj2026Ops)}</div><div class="pct">${SEASON_COMPLETE ? 'next season' : 'full season'}</div></div>
+        <div class="stat-tile"><div class="lbl">${PROJ_YEAR} HR / WAR proj</div><div class="val" style="font-size:14px">${Number.isFinite(proj2026Hr) ? Math.round(proj2026Hr) : '—'} · ${fmt(proj2026War, 1)}</div></div>
         <div class="stat-tile"><div class="lbl">FV (5-yr WAR)</div><div class="val">${fv != null ? fmt(fv, 1) : '—'}</div>${grade != null ? `<div class="pct">grade ${grade}</div>` : ''}</div>
         <div class="stat-tile"><div class="lbl">Defense (OAA 3yr)</div><div class="val">${Number.isFinite(row.OAA_stabilized) ? ((row.OAA_stabilized >= 0 ? '+' : '') + row.OAA_stabilized.toFixed(1)) : '—'}</div></div>
         <div class="stat-tile" title="% of swings where exit velo is ≥ 80% of theoretical max for the bat-speed/pitch-speed pair. Best contact-quality metric."><div class="lbl">Squared-up %</div><div class="val">${_su && Number.isFinite(_su.squared_up_pct) ? _su.squared_up_pct.toFixed(1) + '%' : '—'}</div></div>
@@ -50659,8 +50721,8 @@ function renderOverviewBlock(name, sp, rp, row, of, if_) {
   const isRP = !sp;
   let projEra = null, projWar = null;
   if (sp && typeof projectStatForPitcher === 'function') {
-    projEra = projectStatForPitcher(name, 'era', 2026);
-    projWar = projectStatForPitcher(name, 'war', 2026);
+    projEra = projectStatForPitcher(name, 'era', PROJ_YEAR);
+    projWar = projectStatForPitcher(name, 'war', PROJ_YEAR);
   } else if (rp) {
     const career = (typeof RP_CAREER !== 'undefined' && RP_CAREER.career && RP_CAREER.career[name]) || [];
     if (typeof rpProjectNextYear === 'function') {
@@ -50732,14 +50794,17 @@ function renderOverviewBlock(name, sp, rp, row, of, if_) {
   // talent baseline. At 130+ IP the actual gets 90% weight; below that it
   // scales linearly. Counting stats project current pace forward with a
   // safety pull toward baseline.
+  // (Skipped once the season is over — the 2026 line is final, and the
+  // projection tiles below show NEXT season instead of a phantom
+  // "rest of 2026" built on 170 − IP innings that will never be pitched.)
   let _fullSeason26Era = null, _fullSeason26War = null;
   const _fullIp = 170, _confIp = 130;
-  if (Number.isFinite(_era26) && Number.isFinite(_ip26) && _ip26 > 0
+  if (!SEASON_COMPLETE && Number.isFinite(_era26) && Number.isFinite(_ip26) && _ip26 > 0
       && Number.isFinite(projEra)) {
     const _conf = Math.min(0.90, _ip26 / _confIp);
     _fullSeason26Era = _conf * _era26 + (1 - _conf) * projEra;
   }
-  if (Number.isFinite(_war26) && Number.isFinite(_ip26) && _ip26 > 0
+  if (!SEASON_COMPLETE && Number.isFinite(_war26) && Number.isFinite(_ip26) && _ip26 > 0
       && Number.isFinite(projWar)) {
     const _restIp = Math.max(0, _fullIp - _ip26);
     const _pace = _war26 * (_fullIp / _ip26);
@@ -50777,8 +50842,11 @@ function renderOverviewBlock(name, sp, rp, row, of, if_) {
       <div class="stat-tile"><div class="lbl">2026 ERA</div><div class="val" style="color:var(--hot)">${fmt(_era26)}</div><div class="pct">${_ip26 != null ? _ip26.toFixed(1) + ' ip' : '—'}</div></div>
       <div class="stat-tile"><div class="lbl">2026 FIP</div><div class="val">${fmt(_fip26)}</div><div class="pct">skill-only</div></div>
       <div class="stat-tile"><div class="lbl">2026 WAR</div><div class="val" style="color:var(--hot)">${fmt(_war26, 1)}</div></div>
-      <div class="stat-tile" title="Full-season 2026 ERA prediction — actual ERA through today weighted by innings pitched, blended with the regressed rest-of-year talent baseline for the remaining innings. Reflects both what happened and what to expect."><div class="lbl">Full 2026 ERA proj</div><div class="val" style="color:var(--accent)">${fmt(_fullSeason26Era ?? projEra)}</div><div class="pct">${_fullSeason26Era != null ? 'actual + rest-of-year' : 'ensemble'}</div></div>
-      <div class="stat-tile" title="Full-season 2026 WAR — actual WAR through today plus projected rest-of-year WAR (talent baseline × remaining IP / full season)."><div class="lbl">Full 2026 WAR proj</div><div class="val" style="color:var(--accent)">${fmt(_fullSeason26War ?? projWar, 1)}</div><div class="pct">${_fullSeason26War != null ? 'actual + rest-of-year' : 'ensemble'}</div></div>
+      ${SEASON_COMPLETE
+        ? `<div class="stat-tile" title="Projected ${PROJ_YEAR} ERA — the regressed talent baseline (ensemble + age curve) for next season. ${CURRENT_YEAR} is final."><div class="lbl">${PROJ_YEAR} ERA proj</div><div class="val" style="color:var(--accent)">${fmt(projEra)}</div><div class="pct">next season</div></div>
+      <div class="stat-tile" title="Projected ${PROJ_YEAR} WAR — next season's talent baseline. ${CURRENT_YEAR} is final."><div class="lbl">${PROJ_YEAR} WAR proj</div><div class="val" style="color:var(--accent)">${fmt(projWar, 1)}</div><div class="pct">next season</div></div>`
+        : `<div class="stat-tile" title="Full-season 2026 ERA prediction — actual ERA through today weighted by innings pitched, blended with the regressed rest-of-year talent baseline for the remaining innings. Reflects both what happened and what to expect."><div class="lbl">Full 2026 ERA proj</div><div class="val" style="color:var(--accent)">${fmt(_fullSeason26Era ?? projEra)}</div><div class="pct">${_fullSeason26Era != null ? 'actual + rest-of-year' : 'ensemble'}</div></div>
+      <div class="stat-tile" title="Full-season 2026 WAR — actual WAR through today plus projected rest-of-year WAR (talent baseline × remaining IP / full season)."><div class="lbl">Full 2026 WAR proj</div><div class="val" style="color:var(--accent)">${fmt(_fullSeason26War ?? projWar, 1)}</div><div class="pct">${_fullSeason26War != null ? 'actual + rest-of-year' : 'ensemble'}</div></div>`}
       <div class="stat-tile"><div class="lbl">FV</div><div class="val">${fv != null ? fmt(fv, 1) : '—'}</div>${grade != null ? `<div class="pct">grade ${grade}</div>` : ''}</div>
       <div class="stat-tile" title="Real velocity adjusted for extension. A 95 mph FB with 7-ft extension feels like 97."><div class="lbl">Perceived velo</div><div class="val">${_relCur && Number.isFinite(_relCur.eff_velo) ? _relCur.eff_velo.toFixed(1) : '—'}</div></div>
       <div class="stat-tile" title="Feet in front of the rubber the ball is released. League avg ≈ 6.0 ft."><div class="lbl">Extension</div><div class="val">${_relCur && Number.isFinite(_relCur.ext) ? _relCur.ext.toFixed(2) + "'" : '—'}</div></div>
@@ -51426,6 +51494,9 @@ const MLB_AI = (function () {
   }
 
   const SYSTEM = `You are the built-in analyst for "MLB Player Index — 2026", a baseball analytics web app with a 3D player constellation and a team-diamond roster builder.
+TODAY: ${new Date().toISOString().slice(0, 10)}. ${SEASON_COMPLETE
+  ? `The ${CURRENT_YEAR} MLB regular season and postseason are OVER — it is the offseason before ${PROJ_YEAR}. ${CURRENT_YEAR} stats are final (never describe them as "so far" or project the rest of ${CURRENT_YEAR}); projections, standings odds and contention talk refer to ${PROJ_YEAR}. Players with fa_year ${CURRENT_YEAR + 1} or earlier are free agents now; "Free Agent" team = unsigned. There is no trade deadline until July ${PROJ_YEAR} — frame moves as offseason moves (free agency, trades, extensions).`
+  : `The ${CURRENT_YEAR} season is in progress.`}
 The app's core metric is FV (Future Value): one number blending projected production, age curve and contract value. Rough scale: 25+ = MVP/ace tier, 18+ = All-Star, 12 = solid regular, 8 = replacement level.
 
 You have TOOLS that read the app's live data — USE THEM before answering, do not guess:
