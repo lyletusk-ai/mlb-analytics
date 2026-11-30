@@ -4732,8 +4732,10 @@ function computePitcherValue(name) {
   // when really they're just early in the season (Skubal, May 14: 30 IP vs
   // prior 195 IP peak → 0.15 ratio → -30% FV hit, but he's totally healthy).
   // Require ≥80 IP for the current year before it enters the trajectory.
+  // Once the season is over the current year IS a completed season, so an
+  // injury-shortened one counts toward the trajectory like any other.
   const completed = seasons.filter(s =>
-    s.ip >= 30 && (s.year !== CURRENT_YEAR || s.ip >= 80)
+    s.ip >= 30 && (SEASON_COMPLETE || s.year !== CURRENT_YEAR || s.ip >= 80)
   );
   let healthMult = 1.0;
   let healthTag = 'healthy';
@@ -19263,6 +19265,10 @@ function computeOFValue(name) {
     const histWar  = wSum > 0 ? recent3.reduce((a, s, i) => a + s.war * w[i], 0) / wSum : null;
     // Pull in projected current-year WAR via the live-cascading helper.
     // Returns null until 2026 has enough partial-season PA (~50) to project.
+    // Kept after the season too (checked 2026-11-29): this term is the
+    // player's WAR at a FULL season's playing time, while histWar averages
+    // raw season WAR — dropping it in the offseason cut partial-season
+    // rookies hard (JJ Wetherholt 14.1 → 7.8) and inflated big full seasons.
     let projWar = null;
     try {
       if (typeof _projectHitterWar === 'function') {
@@ -22579,7 +22585,7 @@ function computeIFValue(name) {
     const w        = recent3.map((_, i) => recencyW[i] * sampleW[i]);
     const wSum     = w.reduce((a, b) => a + b, 0);
     const histWar  = wSum > 0 ? recent3.reduce((a, s, i) => a + s.war * w[i], 0) / wSum : null;
-    let projWar = null;
+    let projWar = null;   // full-playing-time WAR term — kept year-round (see computeOFValue)
     try {
       if (typeof _projectHitterWar === 'function') {
         projWar = _projectHitterWar(name, 2026, 'IF');
@@ -30443,9 +30449,11 @@ function _blendedTradeStats(name) {
   // OPS blend — early season is heavily noise. Cap 2026 weight at 15%
   // (was 25%) so a cold/hot 30-game start barely shifts trade value;
   // 2025 season-long production stays the dominant signal.
+  // Once the season is over, CURRENT_YEAR is a full season, not a hot/cold
+  // start: it gets up to 60% weight (scaled by sample) instead of 15%.
   let ops = Number.isFinite(ops25) ? ops25 : null;
   if (Number.isFinite(ops26) && Number.isFinite(pa26) && pa26 > 0) {
-    const w = Math.min(0.15, pa26 / 600);
+    const w = SEASON_COMPLETE ? 0.60 * Math.min(1, pa26 / 550) : Math.min(0.15, pa26 / 600);
     if (Number.isFinite(ops25)) ops = (1 - w) * ops25 + w * ops26;
     else ops = ops26;
   }
@@ -30454,7 +30462,7 @@ function _blendedTradeStats(name) {
   if (Number.isFinite(era26)) {
     const sample = Number.isFinite(ip26) ? ip26 : (Number.isFinite(gs26) ? gs26 * 5 : 0);
     if (sample > 0) {
-      const w = Math.min(0.15, sample / 200);
+      const w = SEASON_COMPLETE ? 0.60 * Math.min(1, sample / 160) : Math.min(0.15, sample / 200);
       if (Number.isFinite(era25)) era = (1 - w) * era25 + w * era26;
       else era = era26;
     }
@@ -30465,6 +30473,9 @@ function _blendedTradeStats(name) {
 // Mirrors the multiplier _needWeightedFv uses but applies to any node.
 function _perfAdjustedFv(n) {
   if (!Number.isFinite(n.fv)) return 0;
+  // Season over: FV already folds in the finished season, so a further
+  // "hot/cold start" multiplier would count it twice.
+  if (SEASON_COMPLETE) return Math.max(0, n.fv);
   let fv = n.fv;
   let perfMult = 1.0;
   let sw = 0;
@@ -34466,8 +34477,9 @@ function parseAIQuery(q) {
         // Effect: if the Mets' rotation has been getting shelled in 2026,
         // every starter's weighted FV drops, the SP position-strength tanks,
         // and SP becomes a flagged "need" — surfacing SP trade targets.
+        // (In-season only — after the season, FV already reflects it.)
         try {
-          const r = (typeof lookupRow === 'function') ? lookupRow(n.id) : null;
+          const r = (!SEASON_COMPLETE && typeof lookupRow === 'function') ? lookupRow(n.id) : null;
           if (r) {
             let perfMult = 1.0;
             let sw = 0;
@@ -37337,7 +37349,7 @@ function _applyAIQueryCore({ predicates, keywords, layout }, query, opts) {
           let projEra = null;
           try {
             projEra = (typeof projectStatForPitcher === 'function')
-              ? projectStatForPitcher(n.id, 'era', 2026)
+              ? projectStatForPitcher(n.id, 'era', PROJ_YEAR)
               : null;
           } catch (_e) {}
           if (!Number.isFinite(projEra)) return null;
@@ -38569,7 +38581,7 @@ function renderAllStatsPanel(team, slots, lineupRows, rotation, bullpen, teamCol
   function projStat(name, key) {
     try {
       if (typeof projectStatForPitcher === 'function') {
-        const v = projectStatForPitcher(name, key, 2026);
+        const v = projectStatForPitcher(name, key, PROJ_YEAR);   // next season once CURRENT_YEAR is over
         return Number.isFinite(v) ? v : null;
       }
     } catch (_e) {}
@@ -38705,7 +38717,7 @@ function renderAllStatsPanel(team, slots, lineupRows, rotation, bullpen, teamCol
     <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid rgba(212,165,116,0.20)">
       <div>
         <div style="font:700 17px var(--sans);color:${teamColor}">${team}</div>
-        <div style="font:500 10px var(--mono);color:var(--holo-text-dim);letter-spacing:0.14em;text-transform:uppercase;margin-top:2px">complete team stats · 2026 projection</div>
+        <div style="font:500 10px var(--mono);color:var(--holo-text-dim);letter-spacing:0.14em;text-transform:uppercase;margin-top:2px">complete team stats · ${PROJ_YEAR} projection</div>
       </div>
       <span id="holo-allstats-close" style="cursor:pointer;color:var(--holo-text-dim);font-size:16px;line-height:1" title="close">✕</span>
     </div>
@@ -42462,7 +42474,7 @@ function renderTimeLapseControls() {
     +   '<span style="color:var(--holo-text-dim)">·</span> Injury history (60-Day IL × 1.30 decline)<br>'
     +   '<span style="color:var(--holo-text-dim)">·</span> Power-arm haircut for high-FV pitchers age 32+<br>'
     +   '<strong style="color:#6fd3f5">How to use:</strong><br>'
-    +   '<span style="color:var(--holo-text-dim)">1.</span> Pick a year (2026 = today, 2030 = +4 yrs)<br>'
+    +   '<span style="color:var(--holo-text-dim)">1.</span> Pick a year (' + (SEASON_COMPLETE ? '2026 = the season just finished, 2027 = next season' : '2026 = today') + ', 2030 = +4 yrs)<br>'
     +   '<span style="color:var(--holo-text-dim)">2.</span> Red dots = projected decline · Green dots = growth<br>'
     +   '<span style="color:var(--holo-text-dim)">3.</span> Hit ▶ Play to auto-scrub through all 5 yrs<br>'
     +   '<strong style="color:#6fd3f5">Accuracy:</strong> roughly Marcel++ (RMSE ~20% on next-year WAR). Better than pure age curve, behind Steamer / ZiPS. Visualization aid, not a forecast.'
@@ -46624,7 +46636,7 @@ function renderTeamDiamondOverlay(layout) {
         ? (typeof projectOFStat === 'function' ? projectOFStat : null)
         : (typeof projectIFStat === 'function' ? projectIFStat : null);
       if (!fn) return null;
-      const v = fn(r.Name, 'ops', 2026);
+      const v = fn(r.Name, 'ops', PROJ_YEAR);   // next season once CURRENT_YEAR is over
       return Number.isFinite(v) ? v : null;
     } catch (_e) { return null; }
   }
@@ -46852,7 +46864,7 @@ function renderTeamDiamondOverlay(layout) {
   function projPitcherStat(name, key) {
     try {
       if (typeof projectStatForPitcher === 'function') {
-        const v = projectStatForPitcher(name, key, 2026);
+        const v = projectStatForPitcher(name, key, PROJ_YEAR);   // next season once CURRENT_YEAR is over
         return Number.isFinite(v) ? v : null;
       }
     } catch (_e) {}
