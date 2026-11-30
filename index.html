@@ -4513,7 +4513,7 @@ function computePitcherValue(name) {
       const DAMPEN = 0.82;
       return {
         ...pp,
-        fv: Math.round(pp.fv * DAMPEN * 10) / 10,
+        fv: Math.max(0, Math.round(pp.fv * DAMPEN * 10) / 10),
         proj5yr: Math.round(pp.proj5yr * DAMPEN * 10) / 10,
       };
     }
@@ -4630,7 +4630,12 @@ function computePitcherValue(name) {
   function projectYear(projYear) {
     let val = baseline;
     if (birthYear && curve) val += ageCost(projYear - birthYear) - ageCost(baselineAge);
-    return Math.max(-1, val);  // clip unreasonably negative projections
+    // Floor at replacement (0): a pitcher the age curve projects below
+    // replacement simply stops getting innings (released / retired) — he
+    // doesn't keep costing wins. The old −1 floor stacked up to −5 over the
+    // 5-yr window and gave productive veterans NEGATIVE FV (Merrill Kelly
+    // −4.8 after a 3.1-WAR 2025, deGrom −1.1, Gausman 1.7).
+    return Math.max(0, val);
   }
 
   const horizonYears = [1, 2, 3, 4, 5].map(k => CURRENT_YEAR + k);
@@ -4937,7 +4942,7 @@ function computePitcherValue(name) {
   }
 
   return {
-    fv: Math.round(fv * 10) / 10,
+    fv: Math.max(0, Math.round(fv * 10) / 10),   // floor at replacement — a player below it gets released, he doesn't cost value
     proj5yr: Math.round(proj5yr * 10) / 10,
     ceiling5yr: Math.round(ceiling5yr * 10) / 10,
     floor5yr: Math.round(floor5yr * 10) / 10,
@@ -11962,7 +11967,10 @@ function rpFV(r, career) {
   if (eraForBonus <= 2.00) eraBonus = 0.5;
   else if (eraForBonus <= 2.50) eraBonus = 0.3;
   else if (eraForBonus >= 5.00) eraBonus = -0.3;
-  return proj5 * health + youth + eraBonus;
+  // Floor at replacement: the age/ERA penalties used to drag a fading
+  // veteran's FV below zero, which reads as "costs wins" rather than "gets
+  // released".
+  return Math.max(0, proj5 * health + youth + eraBonus);
 }
 
 // Precompute FV for each reliever and attach
@@ -19132,7 +19140,7 @@ function _hitterValueFromBaseline(name, row, baselineWar, kind, signals) {
   // could be far above or below this point estimate.
   const ceiling5yr = proj5yr * 1.55 + posAdj;
   const floor5yr   = proj5yr * 0.40 + posAdj;
-  const fv = proj5yr + posAdj;
+  const fv = Math.max(0, proj5yr + posAdj);   // floor at replacement (see computePitcherValue)
   return {
     proj5yr,
     fv,
@@ -19333,7 +19341,7 @@ function computeOFValue(name) {
   }
   const fv = proj5yr + ageBonus + opsBonus + posAdj + defBonus;
   return {
-    fv: Math.round(fv * 10) / 10,
+    fv: Math.max(0, Math.round(fv * 10) / 10),   // floor at replacement — a player below it gets released, he doesn't cost value
     proj5yr, ceiling5yr, floor5yr,
     healthMult, healthTag,
     ageBonus, opsBonus, posAdj, defBonus, posCode,
@@ -22655,7 +22663,7 @@ function computeIFValue(name) {
   }
   const fv = proj5yr + ageBonus + opsBonus + posAdj + defBonus;
   return {
-    fv: Math.round(fv * 10) / 10,
+    fv: Math.max(0, Math.round(fv * 10) / 10),   // floor at replacement — a player below it gets released, he doesn't cost value
     proj5yr, ceiling5yr, floor5yr,
     healthMult, healthTag,
     ageBonus, opsBonus, posAdj, defBonus, posCode,
